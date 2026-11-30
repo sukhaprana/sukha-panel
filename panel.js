@@ -24,8 +24,8 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catc
 /* ВЕРСИЯ СБОРКИ ПАНЕЛИ. Показывается на экране входа и в профиле; сервер сверяет её
    при каждом обновлении данных (bootstrap.build) и подсказывает, какая из сторон устарела.
    При публикации новой версии: увеличьте BUILD здесь, CORE_BUILD (общий с сервером) и ?v=… в index.html. */
-const BUILD = 9;
-const BUILD_NAME = 'v9 · 30 ноября 2026';
+const BUILD = 10;
+const BUILD_NAME = 'v10 · 30 ноября 2026';
 
 /* ════════════════════════════════════════════════════════════════════════
    БЛОК 1 · НАСТРОЙКИ (CONFIG)
@@ -57,7 +57,7 @@ const CONFIG = Object.assign({
 /*@CORE-START — отсюда и до @CORE-END код общий для браузера и Google Apps Script */
 /* Версия данных/протокола: панель и сервер сверяют её, чтобы подсказать, что нужно обновить.
    panel.js BUILD == Code.gs CORE_BUILD в одной поставке. */
-const CORE_BUILD = 9;
+const CORE_BUILD = 10;
 /* ════════════════════════════════════════════════════════════════════════
    БЛОК 2 · УТИЛИТЫ
    Что делает:   даты, деньги, экранирование текста — мелкие помощники для всего кода.
@@ -691,6 +691,19 @@ function createServer(opts){
     db.finance[m] = { income:{}, fixed: src ? { ...src.fixed } : Object.fromEntries(FIXED_EXPENSES.map(f => [f.k, f.def])), taxRate: src ? src.taxRate : 1,
       trainers:{}, adminsManual:{}, purchases:[], utilities: src ? src.utilities.map(x => ({ ...x, id:uid('ut'), date:m+'-01' })) : [], custom:[], marketing:[], marketingMigrated:true, ownerOps:[] };
     return db.finance[m];
+  }
+
+  /* Отпечаток нужен только для защиты от одновременного изменения доходов,
+     авторизацию каждой операции отдельно проверяет ownerOnly. */
+  function incomeSnapshot(month){
+    if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month||''))err('Укажите месяц.','VALIDATION');
+    const f=ensureFinance(month);
+    return {sales:(db.sales||[]).filter(s=>s.date?.startsWith(month+'-')),income:f.income||{},transactions:f.transactions||[],incomeSource:f.incomeSource||'sales',generation:f.incomeGeneration||0};
+  }
+  function incomeRevision(snapshot){
+    const text=JSON.stringify(snapshot);let a=2166136261,b=5381;
+    for(let i=0;i<text.length;i++){a=Math.imul(a^text.charCodeAt(i),16777619);b=Math.imul(b,33)^text.charCodeAt(i);}
+    return `${text.length}:${a>>>0}:${b>>>0}`;
   }
 
   function applyTaskUpdate(u, old, patch){
@@ -1477,11 +1490,15 @@ function createServer(opts){
     },
     deleteSale({ id }, u){ payrollOnly(u); db.sales = db.sales.filter(x => x.id!==id); save(); return { ok:true }; },
     /** Импорт заказов из CSV выгрузки (orders_*.csv). Только владелец. Защита от formula injection. */
-    importFinanceOrders({ month, orders }, u){
+    importFinanceOrders({ month, orders, confirmSource }, u){
       ownerOnly(u);
+      if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month||''))err('Укажите месяц.','VALIDATION');
       if (!Array.isArray(orders) || !orders.length) err('Нет данных для импорта.','VALIDATION');
       if (orders.length > 2000) err('Слишком много строк (макс. 2000). Разбейте файл.','VALIDATION');
-      ensureFinance(month || todayStr().slice(0,7));
+      const f=ensureFinance(month);
+      if(f.incomeSource==='transactions'&&confirmSource!==true)err('Подтвердите переход от транзакций к журналу продаж.','VALIDATION');
+      /* Проверяем весь пакет до записи: другая дата не должна незаметно попасть в иной месяц. */
+      orders.forEach(ord=>{if(!ord||!validDate(ord.date)||!ord.date.startsWith(month+'-')||amountValue(ord.netAmount)===null||amountValue(ord.discount||0)===null||Number(ord.discount||0)>100||ord.sellerId&&!db.users.some(x=>x.id===ord.sellerId))err('Проверьте месяц, даты, суммы и продавцов импорта.','VALIDATION');});
       db.sales = db.sales || [];
       const sanitize = (val) => String(val ?? '').replace(/^[=+\-@\t\r]+/, '').trim().slice(0, 300);
       let importedCount = 0, totalAmount = 0, skipped = 0;
@@ -1519,8 +1536,52 @@ function createServer(opts){
         importedCount++;
         totalAmount += price;
       });
-      save();
-      return { ok: true, count: importedCount, totalAmount, skipped, sales: db.sales };
+      f.incomeSource='sales';save();
+      return { ok: true, count: importedCount, totalAmount, skipped, sales: db.sales,finance:db.finance };
+    },
+    /** Транзакции — поступления денег, а не товарный состав заказа.
+        Они заменяют автоматический источник доходов месяца, не дублируя журнал. */
+    importFinanceTransactions({month,transactions,confirmSource},u){
+      ownerOnly(u);
+      if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month||''))err('Укажите месяц.','VALIDATION');
+      if(confirmSource!==true)err('Подтвердите учёт доходов по транзакциям вместо журнала.','VALIDATION');
+      if(!Array.isArray(transactions)||!transactions.length||transactions.length>2000)err('Нужно от 1 до 2000 транзакций.','VALIDATION');
+      const f=ensureFinance(month),seen=new Map(Object.values(db.finance).flatMap(f=>f.transactions||[]).map(t=>[t.externalId,t]));let skipped=0;const added=[];
+      transactions.forEach(t=>{
+        if(!t||!/^[A-Za-z0-9_.:@-]{1,100}$/.test(t.externalId||'')||!validDate(t.date)||!t.date.startsWith(month+'-')||!['sale','refund','deposit'].includes(t.kind)||!(amountValue(t.amount)>0))err('Неверные ID, дата, операция или сумма транзакции.','VALIDATION');
+        const row={externalId:t.externalId,date:t.date,kind:t.kind,amount:amountValue(t.amount)};
+        const old=seen.get(row.externalId);
+        if(old){if(old.date!==row.date||old.kind!==row.kind||old.amount!==row.amount)err('Транзакция с этим ID уже сохранена с другими данными.','CONFLICT');skipped++;return;}
+        seen.set(row.externalId,row);added.push({...row,id:uid('tx'),createdBy:u.id,createdAt:nowIso()});
+      });
+      if((f.transactions||[]).length+added.length>10000)err('В месяце слишком много транзакций (максимум 10000).','VALIDATION');
+      f.transactions=[...(f.transactions||[]),...added];f.incomeSource='transactions';save();
+      return {ok:true,count:added.length,skipped,net:added.reduce((s,t)=>s+(t.kind==='refund'?-t.amount:t.amount),0),finance:db.finance};
+    },
+    getIncomeResetPreview({month},u){
+      ownerOnly(u);const snap=incomeSnapshot(month);
+      return {revision:incomeRevision(snap),sales:snap.sales.length,transactions:snap.transactions.length,manual:Object.values(snap.income).reduce((a,v)=>a+(Number(v)||0),0)};
+    },
+    resetFinanceIncome({month,revision,confirmation},u){
+      ownerOnly(u);if(confirmation!==month)err('Введите месяц в формате ГГГГ-ММ для подтверждения.','VALIDATION');
+      const snap=incomeSnapshot(month),f=ensureFinance(month);
+      if(revision!==incomeRevision(snap))err('Доходы изменились. Откройте подтверждение заново.','CONFLICT');
+      if(!snap.sales.length&&!snap.transactions.length&&!Object.values(snap.income).some(v=>Number(v)))err('Доходы уже обнулены.','VALIDATION');
+      /* Одна закрытая копия на месяц. Повторный клик не затирает возможность восстановления. */
+      f.incomeResetBackup={...JSON.parse(JSON.stringify(snap)),resetBy:u.id,resetAt:nowIso()};
+      db.sales=db.sales.filter(s=>!s.date?.startsWith(month+'-'));f.income={};f.transactions=[];f.incomeSource='sales';f.incomeGeneration=(f.incomeGeneration||0)+1;save();
+      return {sales:db.sales,finance:db.finance};
+    },
+    restoreFinanceIncome({month},u){
+      ownerOnly(u);incomeSnapshot(month);const f=ensureFinance(month),copy=f.incomeResetBackup;
+      if(!copy)err('Нет сохранённого обнуления.','NOT_FOUND');
+      const current=incomeSnapshot(month);
+      if(current.sales.length||current.transactions.length||Object.values(current.income).some(v=>Number(v)))err('После обнуления добавлены доходы. Сначала сохраните их отдельно: восстановление их не перезаписывает.','CONFLICT');
+      if(copy.sales.some(s=>db.sales.some(x=>x.id===s.id)))err('Обнаружен конфликт продаж.','CONFLICT');
+      const liveIds=new Set(Object.values(db.finance).flatMap(f=>f.transactions||[]).map(t=>t.externalId));
+      if(copy.transactions.some(t=>liveIds.has(t.externalId)))err('Транзакция из копии уже сохранена в другом месяце.','CONFLICT');
+      db.sales.push(...copy.sales);f.income=copy.income;f.transactions=copy.transactions;f.incomeSource=copy.incomeSource;f.incomeGeneration=(f.incomeGeneration||0)+1;delete f.incomeResetBackup;save();
+      return {sales:db.sales,finance:db.finance};
     },
     savePayroll({ month, adminId, data }, u){
       payrollOnly(u);
@@ -2804,7 +2865,7 @@ function renderModal(){
     <div class="modal-f"><button type="button" class="btn" data-act="close">Отмена</button><button class="btn primary" type="submit">Сменить</button></div></form></div>`;
   /* Важные контакты: добавление/редактирование */
   if (m.type==='contact') return contactModal(m);
-  if (m.type==='confirm') return `<div class="overlay" data-act="close-bg"><div class="modal" style="max-width:440px"><h3>${esc(m.title)}</h3><p class="muted">${esc(m.text)}</p>
+  if (m.type==='confirm') return `<div class="overlay" data-act="close-bg"><div class="modal" style="max-width:440px"><h3>${esc(m.title)}</h3><p class="muted">${esc(m.text)}</p>${m.confirmMonth?`<label class="field">Введите ${esc(m.confirmMonth)} для подтверждения<input class="input" id="income-reset-month" autocomplete="off" placeholder="ГГГГ-ММ"></label>`:''}
     <div class="modal-f"><button class="btn" data-act="close">Отмена</button><button class="btn primary" data-act="confirm-yes" style="background:var(--st-over);border-color:var(--st-over);color:#fff">${esc(m.yes||'Удалить')}</button></div></div></div>`;
   if (m.type==='confirm-chain') {
     const isRec = !!m.task.recurringId;
@@ -3173,7 +3234,7 @@ const PAY_DEFAULT = { tr:{ mode:'perClass', amount:0 }, mgr:{ mode:'fixed', amou
 const payRecord = (M, key) => (((S.data.pay||{})[M])||{})[key] || {};
 function revenueOf(M){
   const f = (S.data.finance||{})[M]; const manual = f ? Object.values(f.income||{}).reduce((a,v) => a + (Number(v)||0), 0) : 0;
-  return salesOf(M).reduce((a,x) => a + x.price, 0) + manual;
+  return (f?.incomeSource==='transactions'?(f.transactions||[]).reduce((a,t)=>a+(t.kind==='refund'?-t.amount:t.amount),0):salesOf(M).reduce((a,x) => a + x.price, 0)) + manual;
 }
 function payAccrual(M, key){
   const [kind, id] = key.split(':'); const r = { ...PAY_DEFAULT[kind], ...((((S.data.rates||{})[PAY_KINDS[kind].rates])||{})[id] || {}) };
@@ -3434,11 +3495,15 @@ function calcFinance(M){
   const cfg = S.data.finConfig || { income:INCOME_LINES, expenses:FIXED_EXPENSES.filter(e => e.k!=='manager') };
   const R = S.data.rates || { trainers:{}, staff:{} };
   const sales = salesOf(M);
-  const auto = {}; sales.forEach(s => { const l = PRODUCT[s.product]?.line || 'other'; auto[l] = (auto[l]||0) + s.price; });
+  const auto = {}; (f.incomeSource==='transactions'?[]:sales).forEach(s => { const l = PRODUCT[s.product]?.line || 'other'; auto[l] = (auto[l]||0) + s.price; });
   const known = new Set(cfg.income.map(l => l.k));
   const lostAuto = Object.entries(auto).filter(([k]) => !known.has(k)).reduce((a,[,v]) => a+v, 0); // продажи по удалённым строкам
   const income = cfg.income.map(l => { const a = l.manualOnly ? 0 : (auto[l.k]||0), m = Number(f.income[l.k])||0; return { ...l, auto:a, manual:m, total:a+m }; });
   if (lostAuto) income.push({ k:'__other', name:'Прочие продажи из журнала', group:'Прочее', auto:lostAuto, manual:0, total:lostAuto, system:true });
+  if(f.incomeSource==='transactions'){
+    const total=kind=>(f.transactions||[]).filter(t=>t.kind===kind).reduce((a,t)=>a+t.amount,0);
+    [{k:'__tx_sales',name:'Поступления от продаж',sum:total('sale')},{k:'__tx_refunds',name:'Возвраты продаж',sum:-total('refund')},{k:'__tx_deposits',name:'Пополнения депозитов',sum:total('deposit')}].forEach(t=>income.push({k:t.k,name:t.name,group:'Транзакции',auto:t.sum,manual:0,total:t.sum,system:true}));
+  }
   const incomeTotal = income.reduce((x,l) => x+l.total, 0);
   // ФОТ: одна сумма начисления на человека и должность — та же, что в «Продажи и зарплата». Выданное по журналу — для контроля
   const paid = {}; (S.data.payouts||[]).filter(p => p.issuedAt && payoutMonth(p)===M).forEach(p => { paid[p.recipient] = (paid[p.recipient]||0) + (Number(p.amount)||0); });
@@ -3518,13 +3583,13 @@ function viewFin(){
   const tile = (label, v, hint, color) => `<div class="card bigkpi"><span class="eyebrow">${label}</span><b class="num" style="${color?`color:${color}`:''}">${money(v)}</b><span class="small muted">${hint}</span></div>`;
   const tools = (kind, l) => l.system ? '' : `<span class="row-tools"><button class="iconbtn sm" data-act="cfg-ren" data-kind="${kind}" data-k="${l.k}" aria-label="Переименовать «${esc(l.name)}»" title="Переименовать">✎</button><button class="iconbtn sm" data-act="cfg-del" data-kind="${kind}" data-k="${l.k}" aria-label="Удалить «${esc(l.name)}»" title="Удалить">✕</button></span>`;
   const incRow = l => `<tr><td><span class="ln">${esc(l.name)}</span>${tools('income', l)}</td><td class="r muted">${l.manualOnly?'':(l.auto?money(l.auto):'—')}</td><td class="r">${l.system?'':numIn('income.'+l.k, l.manual, l.name)}</td><td class="r"><b>${l.total?money(l.total):'—'}</b></td></tr>`;
-  const incomeCard = `<div class="card"><div class="card-h"><h3>1. Доходы</h3><span class="small muted">из журнала продаж + вручную</span></div>
-    <div class="tbl-wrap"><table class="tbl fin"><thead><tr><th>Источник</th><th class="r">Из журнала</th><th class="r">Вручную</th><th class="r">Итого</th></tr></thead><tbody>
+  const incomeCard = `<div class="card"><div class="card-h"><h3>1. Доходы</h3><span class="small muted">${c.f.incomeSource==='transactions'?'из транзакций + вручную':'из журнала продаж + вручную'}</span><button class="btn sm danger" data-act="income-reset">Обнулить доходы месяца</button>${c.f.incomeResetBackup?'<button class="btn sm" data-act="income-restore">Восстановить последнее обнуление</button>':''}</div>
+    <div class="tbl-wrap"><table class="tbl fin"><thead><tr><th>Источник</th><th class="r">${c.f.incomeSource==='transactions'?'Из транзакций':'Из журнала'}</th><th class="r">Вручную</th><th class="r">Итого</th></tr></thead><tbody>
     ${groups.map(g => `<tr class="grp"><td colspan="4">${esc(g)}</td></tr>${c.income.filter(l => l.group===g).map(incRow).join('')}`).join('')}
     ${true ? `<tr><td colspan="4"><form class="fin-add" id="cfg-add-income"><input class="input" name="name" placeholder="Новая строка дохода" required aria-label="Название"><input class="input" name="group" placeholder="Группа" list="fin-groups" value="${esc(groups[groups.length-1]||'Прочее')}" aria-label="Группа"><button class="btn sm primary" type="submit">+ Добавить</button></form>
       <datalist id="fin-groups">${groups.map(g => `<option value="${esc(g)}">`).join('')}</datalist></td></tr>` : ''}
     <tr class="sum"><td>Итого доходов</td><td></td><td></td><td class="r">${money(c.incomeTotal)}</td></tr></tbody></table></div>
-    <p class="small muted">«Из журнала» — продажи из «Продажи и зарплата» (${c.salesCount} за месяц). «Вручную» — то, что прошло мимо журнала, и расхождение с кассой. ✎ — переименовать строку, ✕ — удалить (продажи удалённой строки попадут в «Прочие продажи из журнала»).</p></div>`;
+    <p class="small muted">${c.f.incomeSource==='transactions'?'Автоматические доходы взяты из транзакций: продажи из журнала повторно не прибавляются. Возвраты вычитаются; депозиты показаны отдельно. Импорт транзакций не создаёт товарные продажи для процентов администратора.':'«Из журнала» — продажи из «Продажи и зарплата» ('+c.salesCount+' за месяц).'} «Вручную» — то, что прошло мимо журнала, и расхождение с кассой. ✎ — переименовать строку, ✕ — удалить (продажи удалённой строки попадут в «Прочие продажи из журнала»).</p></div>`;
   const roleOrder = ['Управляющий','Администратор','СММ','Тренер'];
   const fotHtml = roleOrder.map(role => { const rows = c.fotRows.filter(r => r.role===role); if (!rows.length) return '';
     const body = rows.map(r => `<tr><td>${esc(r.name)}<div class="small muted">${esc(r.how)}${r.manual!==null?' · сумма введена вручную':''}</div></td>
@@ -3576,12 +3641,12 @@ function viewFin(){
       ${finList('custom','Затраты собственников', c.f.custom, 'Ваши личные траты на студию.', true)}</div>
     <div class="card">
       <div class="card-h">
-        <h3>Загрузка заказов из CSV</h3>
-        <span class="small muted">выгрузка orders_YYYYMMDD_HHMMSS.csv</span>
+        <h3>Загрузка доходов из CSV</h3>
+        <span class="small muted">выгрузки orders или transactions</span>
       </div>
       <div class="dropzone" id="csv-dropzone" role="button" tabindex="0" style="padding:20px;text-align:center;cursor:pointer;border:2px dashed var(--border);border-radius:12px;background:var(--bg-soft)">
-        <b>Выберите или перетащите файл заказов (.csv)</b>
-        <div class="small muted" style="margin-top:6px">Например: orders_20261029_164741.csv · разделитель «;»</div>
+        <b>Выберите или перетащите CSV заказов или транзакций</b>
+        <div class="small muted" style="margin-top:6px">orders_20261029_164741.csv или transactions_20261130_222023.csv · разделитель «;» · до 2 МБ</div>
         <input type="file" id="csv-file-input" accept=".csv,text/csv" hidden>
       </div>
       <div id="csv-preview-area" style="margin-top:12px"></div>
@@ -3949,10 +4014,25 @@ async function downloadPdf(kind){
   await window.html2pdf().set({ margin:10, filename:name, jsPDF:{ unit:'mm', format:'a4', orientation:'landscape' } }).from(el).save();
 }
 
-/** Парсер CSV выгрузки заказов студии (разделитель ;, кавычки, RU-даты и числа). */
-function parseOrdersCSV(text) {
-  const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
-  if (lines.length < 2) return [];
+/** CSV обоих видов: BOM, экранированные кавычки и переносы строк внутри поля. */
+function readStudioCSV(text){
+  const rows=[];let row=[],cell='',quoted=false;
+  text=String(text).replace(/^\uFEFF/,'');
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(c==='"'){if(quoted&&text[i+1]==='"'){cell+='"';i++;}else if(quoted||!cell.trim())quoted=!quoted;else throw Error('Кавычка внутри неэкранированного поля.');}
+    else if(c===';'&&!quoted){row.push(cell.trim());cell='';}
+    else if((c==='\n'||c==='\r')&&!quoted){if(c==='\r'&&text[i+1]==='\n')i++;row.push(cell.trim());if(row.some(Boolean))rows.push(row);row=[];cell='';}
+    else cell+=c;
+  }
+  if(quoted)throw Error('Не закрыта кавычка в CSV.');
+  row.push(cell.trim());if(row.some(Boolean))rows.push(row);return rows;
+}
+function parseStudioCSV(text){
+  const rows=readStudioCSV(text);if(!rows.length)throw Error('CSV пуст.');
+  const head=rows.shift().map(x=>x.toLowerCase().replace(/ё/g,'е').replace(/\s+/g,' ').trim());
+  const at=name=>head.indexOf(name),isTx=['касса','дата','назначение','операция','сумма','id'].every(x=>head.includes(x));
+  if(!isTx&&!(head[0]?.includes('дат')&&head[1]?.includes('клиент')&&head[2]?.includes('сумм')&&head[5]?.includes('состав')))throw Error('Неизвестный формат. Нужна выгрузка orders или transactions с исходными заголовками.');
   const matchProduct = (name) => {
     /* Полное сопоставление «Состав продажи» из выгрузки orders_*.csv со справочником PRODUCTS.
        Порядок важен: сначала специфичные («утренний», «коммерческ», «беременн»),
@@ -3977,57 +4057,29 @@ function parseOrdersCSV(text) {
     if (s.includes('разовое')) return 'single';
     return 'other'; // «БЕСПЛАТНО», «Чайная церемония» и прочее — попадает в «Прочие продажи из журнала»
   };
-  const parseNum = v => parseFloat(String(v || '0').replace(/\s+/g, '').replace(',', '.')) || 0;
-  const result = [];
-  for (let i = 1; i < lines.length; i++) {
-    // Простой парсер с учётом кавычек и ;
-    const row = [];
-    let cur = '', inQ = false;
-    const line = lines[i];
-    for (let j = 0; j < line.length; j++) {
-      const ch = line[j];
-      if (ch === '"') { inQ = !inQ; continue; }
-      if (ch === ';' && !inQ) { row.push(cur); cur = ''; continue; }
-      cur += ch;
+  const parseNum=v=>{const str=String(v??'').replace(/[\s\u00a0]/g,'').replace(',','.');if(!str)return 0;if(!/^-?\d+(?:\.\d+)?$/.test(str))throw Error('Некорректная сумма в CSV.');const n=Number(str);if(!Number.isFinite(n)||Math.abs(n)>1e9)throw Error('Сумма вне допустимого диапазона.');return n;};
+  const dateOf=v=>{const m=String(v||'').match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:\s|$)/);const date=m?`${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`:String(v||'').slice(0,10);if(!validDate(date))throw Error('Некорректная дата в CSV.');return date;};
+  const result={format:isTx?'transactions':'orders',orders:[],transactions:[],skipped:0,rows:rows.length};
+  rows.forEach((clean,index)=>{
+    if(clean.length!==head.length)throw Error(`Строка ${index+2}: число столбцов не совпадает с заголовком.`);
+    if(isTx){
+      const purpose=clean[at('назначение')].toLowerCase(),operation=clean[at('операция')].toLowerCase();
+      const kind=operation==='зачисление'&&purpose==='продажа'?'sale':operation==='списание'&&purpose==='возврат продажи'?'refund':operation==='зачисление'&&purpose==='зачисление на депозит'?'deposit':'';
+      if(!kind){result.skipped++;return;}
+      const amount=Math.abs(parseNum(clean[at('сумма')]));if(!amount){result.skipped++;return;}
+      const externalId=clean[at('id')];if(!/^[A-Za-z0-9_.:@-]{1,100}$/.test(externalId))throw Error(`Строка ${index+2}: неверный ID транзакции.`);
+      result.transactions.push({externalId,date:dateOf(clean[at('дата')]),kind,amount});return;
     }
-    row.push(cur);
-    const clean = row.map(c => c.replace(/^"|"$/g, '').trim());
-    if (clean.length < 6) continue;
-    const dateRaw = clean[0] || '';
-    let isoDate = todayStr();
-    if (dateRaw.includes('.')) {
-      const [dPart] = dateRaw.split(' ');
-      const parts = dPart.split('.');
-      if (parts.length === 3) isoDate = `${parts[2]}-${parts[1].padStart(2,'0')}-${parts[0].padStart(2,'0')}`;
-    }
-    const amount = parseNum(clean[2]);
-    const discount = parseNum(clean[3]);
-    const refund = parseNum(clean[8]);
-    const isRefund = !!(clean[7] && clean[7] !== '-');
-    const net = amount - refund;
-    const sellerName = (clean[6] || '').trim();
-    /* Продавца сопоставляем с сотрудниками панели: по фамилии (первое слово ФИО из выгрузки)
-       или по полному совпадению имени. «-» и пустые — продажа без продавца. */
-    const sur = sellerName.split(' ')[0].toLowerCase();
-    const seller = sellerName && sellerName !== '-' ? (S.data.users || []).find(u => {
-      const fn = String(u.fullName || '').toLowerCase(), nm = String(u.name || '').toLowerCase();
-      return (sur.length > 2 && fn.includes(sur)) || (sellerName.toLowerCase() === nm);
-    }) : null;
-    result.push({
-      date: isoDate,
-      client: clean[1],
-      amount,
-      discount,
-      netAmount: net,
-      isRefund,
-      productKey: matchProduct(clean[5]),
-      itemsName: clean[5],
-      sellerId: seller ? seller.id : '',
-      comment: clean[10] || ''
-    });
-  }
+    const amount=parseNum(clean[2]),refund=parseNum(clean[8]),sellerName=(clean[6]||'').trim();
+    /* Сопоставление продавца сохранено для прежней выгрузки orders. */
+    const sur=sellerName.split(' ')[0].toLowerCase();
+    const seller=sellerName&&sellerName!=='-'?(S.data.users||[]).find(u=>{const fn=String(u.fullName||'').toLowerCase(),nm=String(u.name||'').toLowerCase();return sur.length>2&&fn.includes(sur)||sellerName.toLowerCase()===nm;}):null;
+    result.orders.push({date:dateOf(clean[0]),client:clean[1],amount,discount:parseNum(clean[3]),netAmount:amount-refund,isRefund:!!(clean[7]&&clean[7]!=='-'),productKey:matchProduct(clean[5]),itemsName:clean[5],sellerId:seller?.id||'',comment:clean[10]||''});
+  });
   return result;
 }
+/* Старое имя оставлено для интеграций и тестового крючка. */
+function parseOrdersCSV(text){return parseStudioCSV(text).orders;}
 
 function bindCsvImport() {
   const zone = document.getElementById('csv-dropzone');
@@ -4048,46 +4100,31 @@ function bindCsvImport() {
 }
 
 function handleCsvFile(file, preview) {
-  if (!file.name.toLowerCase().endsWith('.csv') && file.type !== 'text/csv') {
-    toast('Нужен файл .csv', true); return;
-  }
-  const reader = new FileReader();
-  reader.onload = () => {
-    try {
-      const orders = parseOrdersCSV(String(reader.result || ''));
-      if (!orders.length) { preview.innerHTML = '<p class="muted">В файле нет подходящих строк.</p>'; return; }
-      /* Частичные возвраты (вернули не всё) идут в импорт за вычетом возврата;
-         полные возвраты и бесплатные строки отсеиваются — у них netAmount ≤ 0. */
-      const valid = orders.filter(o => o.netAmount > 0);
-      const total = valid.reduce((a, o) => a + o.netAmount, 0);
-      const fullRefunds = orders.filter(o => o.isRefund && o.netAmount <= 0).length;
-      const unknown = [...new Set(valid.filter(o => !PRODUCT[o.productKey]).map(o => o.itemsName))];
-      preview.innerHTML = `
-        <div class="note">Найдено строк: <b>${orders.length}</b>, к импорту: <b>${valid.length}</b> на сумму <b>${money(total)}</b>.
-          Полные возвраты (${fullRefunds}), бесплатные (0 ₽) и дубликаты (та же дата+клиент+сумма) пропускаются.
-          ${unknown.length ? `<b>Нераспознанные позиции</b> (попадут в «Прочие продажи из журнала»): ${esc(unknown.join('; '))}.` : 'Все позиции распознаны.'}</div>
-        <div class="tbl-wrap" style="max-height:220px;overflow:auto;margin:8px 0">
-          <table class="tbl"><thead><tr><th>Дата</th><th>Клиент</th><th>Товар</th><th class="r">Сумма</th><th>Продавец</th></tr></thead>
-          <tbody>${valid.slice(0, 30).map(o => `<tr>
-            <td class="num">${fmtDayShort(o.date)}</td><td>${esc(o.client)}</td>
-            <td class="small">${esc(o.itemsName||o.productKey)}</td>
-            <td class="r">${money(o.netAmount)}</td>
-            <td class="small">${esc(nameOf(o.sellerId) || '—')}</td></tr>`).join('')}
-          ${valid.length > 30 ? `<tr><td colspan="5" class="muted small">… и ещё ${valid.length - 30}</td></tr>` : ''}
-          </tbody></table></div>
-        <div class="toolbar">
-          <button class="btn primary" data-act="csv-import-confirm" id="csv-import-btn">Импортировать в журнал продаж</button>
-          <button class="btn ghost" data-act="csv-import-cancel">Отмена</button>
-        </div>`;
-      // store for confirm
-      S._csvOrders = valid;
-      S._csvMonth = S.finMonth || todayStr().slice(0, 7);
-    } catch (e) {
-      preview.innerHTML = `<p class="muted" style="color:var(--st-over)">Ошибка разбора: ${esc(e.message)}</p>`;
-    }
+  if(S._csvImportBusy){toast('Дождитесь окончания импорта.',true);return;}
+  const selection=S._csvSelection=(S._csvSelection||0)+1;
+  S._csvOrders=null;S._csvTransactions=null;S._csvMonth=null;preview.innerHTML='';
+  if(!file.name.toLowerCase().endsWith('.csv')){toast('Нужен файл .csv',true);return;}
+  if(!file.size||file.size>2*1024*1024){toast('CSV должен быть непустым и не больше 2 МБ.',true);return;}
+  const month=S.finMonth,reader=new FileReader();
+  reader.onload=()=>{
+    if(S._csvSelection!==selection||S.finMonth!==month||!preview.isConnected)return;
+    try{
+      const data=parseStudioCSV(String(reader.result||'')),isTx=data.format==='transactions';
+      const all=isTx?data.transactions:data.orders,rows=all.filter(o=>o.date.startsWith(month+'-'));
+      const valid=isTx?rows:rows.filter(o=>o.netAmount>0);
+      if(valid.length>2000)throw Error('Больше 2000 строк за месяц: разделите файл.');
+      if(!valid.length)throw Error('Нет подходящих строк за '+monthName(month).toLowerCase()+'. Выберите нужный месяц в финансах.');
+      const total=valid.reduce((a,o)=>a+(isTx?(o.kind==='refund'?-o.amount:o.amount):o.netAmount),0);
+      const txSum=kind=>valid.filter(o=>o.kind===kind).reduce((a,o)=>a+o.amount,0);
+      preview.innerHTML=`<div class="note"><b>${isTx?'Транзакции':'Заказы'} · ${monthName(month)}</b><p>Строк к проверке: ${valid.length}. Сумма до проверки дублей: <b>${money(total)}</b>. Строк других месяцев: ${all.length-rows.length}. Пропущено: ${data.skipped+rows.length-valid.length}.</p>
+        ${isTx?`<p>Продажи: ${money(txSum('sale'))}; возвраты: −${money(txSum('refund'))}; депозиты: ${money(txSum('deposit'))}.</p><p>Доходы месяца будут считаться по транзакциям вместо журнала продаж. Ручные доходы сохранятся и прибавятся отдельно — проверьте, нет ли в них тех же оплат. Депозиты считаются полученными деньгами. Товарные продажи и проценты администратора этим файлом не заполняются.</p>`:'<p>Доходы будут считаться по журналу продаж вместо транзакций. Частичные возвраты учтены в суммах; полные возвраты и бесплатные строки не импортируются.</p>'}
+        <p>Повторные строки ${isTx?'с тем же ID транзакции':'с той же датой, клиентом, суммой и примечанием'} сервер пропустит. Итог будет показан после сохранения.</p></div>
+        <div class="tbl-wrap" style="max-height:220px;overflow:auto;margin:8px 0"><table class="tbl"><thead><tr><th>Дата</th><th>${isTx?'Операция':'Клиент'}</th><th>${isTx?'ID':'Товар'}</th><th>Сумма</th></tr></thead><tbody>${valid.slice(0,30).map(o=>`<tr><td>${esc(o.date)}</td><td>${esc(isTx?{sale:'Продажа',refund:'Возврат',deposit:'Депозит'}[o.kind]:o.client)}</td><td>${esc(isTx?o.externalId:o.itemsName)}</td><td>${money(isTx?(o.kind==='refund'?-o.amount:o.amount):o.netAmount)}</td></tr>`).join('')}</tbody></table></div>
+        <div class="toolbar"><button class="btn primary" data-act="csv-import-confirm">${isTx?'Сохранить доходы по транзакциям':'Импортировать заказы в журнал'}</button><button class="btn ghost" data-act="csv-import-cancel">Отмена</button></div>`;
+      S._csvMonth=month;S._csvTransactions=isTx?valid:null;S._csvOrders=isTx?null:valid;
+    }catch(e){S._csvOrders=null;S._csvTransactions=null;preview.innerHTML=`<p role="alert" style="color:var(--st-over)">Ошибка: ${esc(e.message)}</p>`;}
   };
-  reader.onerror = () => toast('Не удалось прочитать файл', true);
-  reader.readAsText(file, 'UTF-8');
+  reader.onerror=()=>toast('Не удалось прочитать файл',true);reader.readAsText(file,'UTF-8');
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -4263,7 +4300,7 @@ root.addEventListener('click', e => {
       });
       break;
     }
-    case 'confirm-yes': { const fn = S.modal.on; S.modal=null; run(async () => { await fn(); render(); }); render(); break; }
+    case 'confirm-yes': { if(S.modal.confirmMonth&&document.getElementById('income-reset-month')?.value!==S.modal.confirmMonth){toast('Введите месяц из подтверждения.',true);break;}const fn = S.modal.on; S.modal=null; run(async () => { await fn(); render(); }); render(); break; }
     /* регулярные дела */
     case 'tpls': S.modal = { type:'tpls' }; render(); break;
     case 'tpl-edit': S.modal = { type:'tpl', tpl: id ? JSON.parse(JSON.stringify(S.data.templates.find(x => x.id===id))) : {} }; render(); document.getElementById('rp-t')?.focus(); break;
@@ -4440,37 +4477,20 @@ root.addEventListener('click', e => {
     });break;
     case 'attachment-delete': {const taskId=el.dataset.task;S.modal={type:'confirm',title:'Удалить вложение?',text:'Файл перестанет быть доступен из задачи.',on:async()=>{const r=await Api.call('deleteTaskAttachment',{taskId,id});replaceIn(S.data.tasks,r.task);S.modal={type:'task',task:JSON.parse(JSON.stringify(r.task))};}};render();break;}
     case 'debt-del': S.modal = { type:'confirm', title:'Удалить запись о долге?', text:'Остаток долга пересчитается.', on: async () => { S.data.debt = await Api.call('deleteDebt', { id }); toast('Удалено'); } }; render(); break;
-    case 'csv-import-cancel': {
-      const prev = document.getElementById('csv-preview-area');
-      if (prev) prev.innerHTML = '';
-      S._csvOrders = null;
-      break;
-    }
+    case 'income-reset': {const month=S.finMonth;run(async()=>{const p=await Api.call('getIncomeResetPreview',{month});S.modal={type:'confirm',title:'Обнулить доходы за '+monthName(month).toLowerCase()+'?',text:`Будут убраны продажи месяца (${p.sales}), транзакции (${p.transactions}) и ручные доходы. Это изменит проценты зарплаты, зависящие от продаж и выручки. Записи расходов, выплат и долгов сохранятся; расчётные налоги и зарплата по процентам пересчитаются. Последнее обнуление можно восстановить, пока не добавлены новые доходы.`,confirmMonth:month,yes:'Обнулить доходы',on:async()=>{const r=await Api.call('resetFinanceIncome',{month,revision:p.revision,confirmation:month});S.data.sales=r.sales;S.data.finance=r.finance;toast('Доходы месяца обнулены');}};render();});break;}
+    case 'income-restore': {const month=S.finMonth;S.modal={type:'confirm',title:'Восстановить доходы за '+monthName(month).toLowerCase()+'?',text:'Вернутся продажи, транзакции и ручные доходы из последнего обнуления. Если после него появились новые доходы, сервер остановит восстановление.',yes:'Восстановить',on:async()=>{const r=await Api.call('restoreFinanceIncome',{month});S.data.sales=r.sales;S.data.finance=r.finance;toast('Доходы восстановлены');}};render();break;}
+    case 'csv-import-cancel': {S._csvSelection=(S._csvSelection||0)+1;const prev=document.getElementById('csv-preview-area');if(prev)prev.innerHTML='';S._csvOrders=null;S._csvTransactions=null;S._csvMonth=null;break;}
     case 'csv-import-confirm': {
-      const orders = S._csvOrders;
-      if (!orders || !orders.length) { toast('Нет данных для импорта', true); break; }
-      run(async () => {
-        let r;
-        try {
-          r = await Api.call('importFinanceOrders', { month: S._csvMonth || S.finMonth, orders });
-        } catch (e) {
-          /* Самая частая причина: на сервере ещё старый Code.gs — метод импорта неизвестен.
-             Сохранить код в редакторе мало: нужно выпустить новую версию развертывания. */
-          if (e.code === 'BAD_REQUEST' || /Неизвестное действие/i.test(e.message)) {
-            e.message = 'Сервер ещё работает на старом коде. Откройте Apps Script → «Развернуть» → «Управление развертываниями» → карандаш → Версия: «Новая версия» → «Развернуть», затем повторите импорт.';
-          }
-          throw e;
-        }
-        S.data.sales = r.sales || S.data.sales;
-        S._csvOrders = null;
-        const prev = document.getElementById('csv-preview-area');
-        if (prev) prev.innerHTML = `<div class="note" style="color:var(--st-done)">Импортировано: <b>${r.count}</b> на сумму <b>${money(r.totalAmount)}</b>${r.skipped ? ` · пропущено ${r.skipped}` : ''}</div>`;
-        toast(`Импорт: ${r.count} продаж`);
-        // обновить финансы месяца
-        if (S.data.finance) delete S.data.finance[S.finMonth];
-        render();
-      });
-      break;
+      const orders=S._csvOrders,transactions=S._csvTransactions,month=S._csvMonth;
+      if(month!==S.finMonth||!(orders?.length||transactions?.length)){toast('Выберите файл заново для текущего месяца.',true);break;}
+      if(S._csvImportBusy)break;S._csvImportBusy=true;el.disabled=true;
+      run(async()=>{try{
+        const r=transactions?await Api.call('importFinanceTransactions',{month,transactions,confirmSource:true}):await Api.call('importFinanceOrders',{month,orders,confirmSource:true});
+        if(r.sales)S.data.sales=r.sales;if(r.finance)S.data.finance=r.finance;
+        S._csvOrders=null;S._csvTransactions=null;S._csvMonth=null;render();
+        const preview=document.getElementById('csv-preview-area');if(preview)preview.innerHTML=`<div class="note">Сохранено новых строк: <b>${r.count}</b> на сумму <b>${money(transactions?r.net:r.totalAmount)}</b>. Пропущено дублей или пустых строк: ${r.skipped}.</div>`;
+        toast('Импорт завершён');
+      }finally{S._csvImportBusy=false;el.disabled=false;}});break;
     }
     case 'debt-from-personal': { const c = calcFinance(S.finMonth); run(async () => {
       for (const o of (c.owners||[]).map(x => x.id)) if (c.personal[o]) S.data.debt = await Api.call('saveDebt', { d:{ owner:o, type:'loan', amount:c.personal[o], date:todayStr(), note:`Личные траты за ${monthName(S.finMonth).toLowerCase()}` } });
@@ -4916,7 +4936,7 @@ if (typeof window!=='undefined' && typeof window.__SP_HOOK__==='function') windo
   views: { day:viewDay, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, penalties:()=>`<div class="toolbar"><label>Месяц<input class="input" type="month" id="f-salmonth" value="${S.salMonth}"></label></div>`+penaltiesJournal(S.salMonth),fin:viewFin, birthdays:viewBirthdays },
   modals: { preset:presetModal, copymonth:copyMonthModal, chain:()=>renderModal(), shifts:shiftsModal, notifyset:notifySetModal },
   computeNotifications, shiftStatus, durStr,
-  parseOrdersCSV, calcFinance, calcPayroll, payPeople, applyCsvImport: (orders, month) => Api.call('importFinanceOrders', { month, orders }),
+  parseOrdersCSV, parseStudioCSV, calcFinance, calcPayroll, payPeople, applyCsvImport: (orders, month) => Api.call('importFinanceOrders', { month, orders }),
   demo: (action, payload) => Api.call(action, payload)
 });
 })();
