@@ -24,8 +24,8 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catc
 /* ВЕРСИЯ СБОРКИ ПАНЕЛИ. Показывается на экране входа и в профиле; сервер сверяет её
    при каждом обновлении данных (bootstrap.build) и подсказывает, какая из сторон устарела.
    При публикации новой версии: увеличьте BUILD здесь, CORE_BUILD (общий с сервером) и ?v=… в index.html. */
-const BUILD = 8;
-const BUILD_NAME = 'v8 · 15 ноября 2026';
+const BUILD = 9;
+const BUILD_NAME = 'v9 · 30 ноября 2026';
 
 /* ════════════════════════════════════════════════════════════════════════
    БЛОК 1 · НАСТРОЙКИ (CONFIG)
@@ -57,7 +57,7 @@ const CONFIG = Object.assign({
 /*@CORE-START — отсюда и до @CORE-END код общий для браузера и Google Apps Script */
 /* Версия данных/протокола: панель и сервер сверяют её, чтобы подсказать, что нужно обновить.
    panel.js BUILD == Code.gs CORE_BUILD в одной поставке. */
-const CORE_BUILD = 8;
+const CORE_BUILD = 9;
 /* ════════════════════════════════════════════════════════════════════════
    БЛОК 2 · УТИЛИТЫ
    Что делает:   даты, деньги, экранирование текста — мелкие помощники для всего кода.
@@ -236,9 +236,11 @@ const validBirthday = value => value==='' || (validDate(value)&&value>='1900-01-
 function birthdayStaff(db){
   return [...(db.users||[]).map(u=>({...u,personKind:'user',recordId:u.id})),...(db.trainers||[]).filter(t=>!t.userId).map(t=>({...t,id:'trainer:'+t.id,recordId:t.id,personKind:'trainer',role:'trainer',status:t.active===false?'inactive':'active',active:t.active!==false}))];
 }
+/* Совместимость: прежнее число дней читаем как один срок; новые настройки допускают несколько. */
+function birthdayOffsets(settings={}){return [...new Set((Array.isArray(settings.birthdayOffsets)?settings.birthdayOffsets:[settings.birthdayDays??7]).map(Number).filter(n=>Number.isInteger(n)&&n>=0&&n<=60))].sort((a,b)=>a-b);}
 function birthdayReminders(users, viewer, settings={}, today=todayStr(), scheduledOnly=false){
   if(!canManageBirthdays(viewer)||settings.types?.birthday===false) return [];
-  const lead=Number.isInteger(Number(settings.birthdayDays))?Math.max(0,Math.min(60,Number(settings.birthdayDays))):7;
+  const offsets=birthdayOffsets(settings);const lead=Math.max(0,...offsets);
   const year=Number(today.slice(0,4));
   const utc=s=>Date.UTC(Number(s.slice(0,4)),Number(s.slice(5,7))-1,Number(s.slice(8,10)));
   return users.filter(u=>u.active&&u.status==='active'&&validBirthday(u.birthDate)&&u.birthDate).flatMap(u=>{
@@ -246,8 +248,9 @@ function birthdayReminders(users, viewer, settings={}, today=todayStr(), schedul
     const atYear=y=>`${y}-${pad(month)}-${pad(Math.min(day,new Date(y,month,0).getDate()))}`;
     let date=atYear(year);if(date<today) date=atYear(year+1);
     const days=Math.round((utc(date)-utc(today))/864e5);
-    if(days>lead||(scheduledOnly&&days!==lead&&days!==0)) return [];
-    return [{id:`bd-${u.id}-${date}-${days===0?'today':'ahead'+lead}`,date,days,at:(days===0?date:addDays(date,-lead))+'T09:00:00',icon:'🎂',title:days===0?'Сегодня день рождения':'Скоро день рождения',text:`${u.fullName||u.name} · ${fmtDayShort(date)}${days?' · через '+days+' дн.':''}`,view:'birthdays'}];
+    if(days>lead||(scheduledOnly&&!offsets.includes(days)&&days!==0)) return [];
+    const reminderLead=scheduledOnly?days:offsets.find(n=>n>=days)??lead;
+    return [{id:`bd-${u.id}-${date}-${days===0?'today':'ahead'+reminderLead}`,date,days,at:(days===0?date:addDays(date,-reminderLead))+'T09:00:00',icon:'🎂',title:days===0?'Сегодня день рождения':'Скоро день рождения',text:`${u.fullName||u.name} · ${fmtDayShort(date)}${days?' · через '+days+' дн.':''}`,view:'birthdays'}];
   });
 }
 const RECEIPT_PLACEHOLDER = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="360" viewBox="0 0 240 360"><rect width="240" height="360" fill="#fffdf6"/><g fill="#9a9a9a" font-family="monospace" font-size="13"><text x="24" y="40">SUKHA PRANA</text><text x="24" y="64">КАССОВЫЙ ЧЕК</text><text x="24" y="100">Отчёт о закрытии смены</text><text x="24" y="130">Безнал ......... 25960</text><text x="24" y="152">Наличные ........... 0</text><text x="24" y="190">ИТОГ ........... 25960</text><text x="24" y="320">(пример фото чека)</text></g><path d="M24 210h192M24 220h150M24 230h170M24 240h120" stroke="#ccc" stroke-width="4"/></svg>');
@@ -371,6 +374,7 @@ const PEN = Object.fromEntries(PENALTIES.map(p => [p.code, p]));
 /* Сумма неустойки с учётом повторности за 90 дней.
    Категория 1 — с первого раза. Категории 2–6 — первый раз устное замечание (0 ₽), со второго раза — первичная сумма, дальше — повторная. */
 function penaltyAmount(p, all){
+  if(p.amount!==undefined&&p.amount!==null&&p.amount!=='') return {sum:Number(p.amount),label:'сумма вручную'};
   const item = PEN[p.code]; if (!item) return { sum:0, label:'' };
   const from = addDays(p.date, -90);
   const prev = all.filter(x => x.id!==p.id && x.adminId===p.adminId && x.code===p.code && x.date>=from && (x.date<p.date || (x.date===p.date && x.id<p.id))).length;
@@ -907,30 +911,12 @@ function createServer(opts){
       if (db.users.some(x => normPhone(x.phone) && normPhone(x.phone)===normPhone(phone))) err('Пользователь с таким телефоном уже есть.','VALIDATION');
       const palette = ['#899C84','#CCC1FF','#EBCB8B','#9FC3BE','#E8B4C4','#B9C7A6','#D6CBB5'];
       const nu = { id:uid('u'), name:shortName(fullName), fullName, login:email, email, phone:String(phone).trim(), role, color:palette[db.users.length % palette.length],
-        active:false, status:'pending', emailVerificationRequired:!!opts.sendVerification, createdAt:nowIso() };
+        active:false, status:'pending', emailVerificationRequired:false, createdAt:nowIso() };
       setPass(nu, pass); db.users.push(nu); db.notifications.push({ id:uid('n'), type:'signup', userId:nu.id, at:nowIso(), read:false }); save();
       event('signup', { user:nu });
       return { ok:true, emailVerificationRequired:!!nu.emailVerificationRequired };
     },
-    requestEmailVerification({email}){
-      const q=String(email||'').trim().toLowerCase();
-      const user=db.users.find(x=>x.email?.toLowerCase()===q && x.status!=='rejected');
-      const silent={ok:true};if(!user || user.emailVerifiedAt || !opts.sendVerification) return silent;
-      db.emailCodes=db.emailCodes||{};const prev=db.emailCodes[user.id];
-      if(prev && prev.createdAt>Date.now()-60000) return silent;
-      const code=opts.resetCode ? opts.resetCode() : String(Math.floor(100000+Math.random()*900000));
-      const sent=opts.sendVerification(user,code);
-      if(sent){db.emailCodes[user.id]={hash:String(opts.hashCode?opts.hashCode(code):hash(code)),exp:Date.now()+900000,tries:0,createdAt:Date.now()};save();}
-      return silent;
-    },
-    confirmEmail({email,code}){
-      const user=db.users.find(x=>x.email?.toLowerCase()===String(email||'').trim().toLowerCase());
-      const rec=user&&(db.emailCodes||{})[user.id];
-      if(!rec||rec.exp<Date.now()||rec.tries>=5) err('Код неверен или истёк.', 'VALIDATION');
-      rec.tries++;save();
-      if(String(opts.hashCode?opts.hashCode(String(code)):hash(String(code)))!==rec.hash) err('Код неверен или истёк.', 'VALIDATION');
-      user.emailVerifiedAt=nowIso();delete db.emailCodes[user.id];save();return {ok:true};
-    },
+
     bootstrap(_, u){
       generateRecurring();
       /* Разовая миграция: «Важные контакты» появились в v3 — при первом открытии переносим
@@ -1107,8 +1093,14 @@ function createServer(opts){
       if (amountValue(p.amount)===null) err('Некорректная сумма.', 'VALIDATION');
       const recipient=db.users.find(x=>x.id===p.recipient&&x.active&&x.status==='active') || db.trainers.find(x=>x.id===p.recipient&&x.active);
       if (!recipient) err('Получатель не найден.', 'VALIDATION');
-      const rec = { id:uid('p'), recipient:p.recipient, periodFrom:p.periodFrom, periodTo:p.periodTo, period:periodLabel(p.periodFrom,p.periodTo), plannedDate:p.plannedDate||todayStr(), comment:String(p.comment||'').slice(0,500), amount:amountValue(p.amount), issuedBy:'', issuedAt:'', createdBy:u.id, createdAt:nowIso() };
+      const salaryKey=String(p.salaryKey||'');if(salaryKey&&!/^(adm|mgr|smm|tr):[A-Za-z0-9_-]+$/.test(salaryKey)) err('Неизвестная должность выплаты.','VALIDATION');if(salaryKey&&salaryKey.slice(salaryKey.indexOf(':')+1)!==p.recipient) err('Должность не соответствует получателю.','VALIDATION');
+      const rec = { salaryKey,id:uid('p'), recipient:p.recipient, periodFrom:p.periodFrom, periodTo:p.periodTo, period:periodLabel(p.periodFrom,p.periodTo), plannedDate:p.plannedDate||todayStr(), comment:String(p.comment||'').slice(0,500), amount:amountValue(p.amount), issuedBy:'', issuedAt:'', createdBy:u.id, createdAt:nowIso() };
       db.payouts.push(rec); save(); return rec;
+    },
+    assignPayoutRole({id,salaryKey},u){
+      ownerOnly(u);const p=db.payouts.find(x=>x.id===id);if(!p)err('Конверт не найден.','NOT_FOUND');
+      if(!/^(adm|mgr|smm|tr):[A-Za-z0-9_-]+$/.test(salaryKey)||salaryKey.slice(salaryKey.indexOf(':')+1)!==p.recipient)err('Должность не соответствует получателю.','VALIDATION');
+      p.salaryKey=salaryKey;save();return p;
     },
     issuePayout({ id }, u){
       if (!Rules.canIssuePayout(u)) err('Нет прав.');
@@ -1211,7 +1203,8 @@ function createServer(opts){
     approveUser({ id, role }, u){
       if (!Rules.canManageTeam(u)) err('Подтверждать заявки может только владелец.');
       const x = db.users.find(y => y.id===id); if (!x) err('Заявка не найдена.','NOT_FOUND');
-      if(x.emailVerificationRequired&&!x.emailVerifiedAt) err('Сотруднику нужно подтвердить email перед одобрением.', 'VALIDATION');
+      /* Одобрение владельца открывает доступ без проверки почты. */
+      x.emailVerificationRequired=false;
       x.status='active'; x.active=true; if (role && ROLES[role]) x.role = role; x.approvedBy=u.id; x.approvedAt=nowIso();
       db.notifications.forEach(n => { if (n.userId===id) n.read = true; }); save();
       return { user:pubUser(x, true), notifications:db.notifications };
@@ -1327,7 +1320,8 @@ function createServer(opts){
         const cur = db.rates.staff[id] || {}; db.rates.staff[id] = { ...cur, mode:rate.mode, amount:cur.amount||0 }; save(); return ratesFor(u);
       }
       const modes = { trainers:RATE_MODES_TRAINER, manager:RATE_MODES_MANAGER, smm:RATE_MODES_SMM }[kind] || RATE_MODES_ADMIN;
-      const r = { mode: modes[rate.mode] ? rate.mode : Object.keys(modes)[0], amount: Math.max(0, Number(rate.amount)||0), ...(kind==='manager' ? { pct: Math.max(0, Math.min(100, Number(rate.pct)||0)) } : {}) };
+      if(rate.amount!==undefined&&amountValue(rate.amount)===null) err('Некорректная ставка.','VALIDATION');
+      const r = { mode: modes[rate.mode] ? rate.mode : Object.keys(modes)[0], amount: Math.max(0, Number(rate.amount??db.rates[kind]?.[id]?.amount)||0), ...(kind==='staff'?{shiftRateExplicit:rate.shiftRateExplicit===true||db.rates.staff?.[id]?.shiftRateExplicit===true}:{}), ...(kind==='manager' ? { pct: Math.max(0, Math.min(100, Number(rate.pct)||0)) } : {}) };
       db.rates[kind] = db.rates[kind] || {}; db.rates[kind][id] = r; save(); return db.rates;
     },
     /* ---------- ШАБЛОНЫ ЗАРПЛАТ: пресеты ставок (владелец и управляющий) ----------
@@ -1447,6 +1441,7 @@ function createServer(opts){
       if ('push' in src) clean.push = !!src.push;
       if ('telegram' in src) clean.telegram = !!src.telegram;
       if ('remindMin' in src) clean.remindMin = num(src.remindMin, base.remindMin, 5, 1440);
+      if ('birthdayOffsets' in src){if(!canManageBirthdays(u)) err('Настройка доступна владельцам и управляющему.');if(!Array.isArray(src.birthdayOffsets)||!src.birthdayOffsets.length||src.birthdayOffsets.length>10||src.birthdayOffsets.some(n=>!Number.isInteger(Number(n))||Number(n)<0||Number(n)>60)) err('Укажите от 1 до 10 сроков от 0 до 60 дней.','VALIDATION');clean.birthdayOffsets=birthdayOffsets(src);}
       if ('birthdayDays' in src){if(!canManageBirthdays(u)) err('Настройка доступна владельцам и управляющему.');const n=Number(src.birthdayDays);if(!Number.isInteger(n)||n<0||n>60) err('Напоминание — от 0 до 60 дней.','VALIDATION');clean.birthdayDays=n;}
       if ('shiftRemindMin' in src) clean.shiftRemindMin = num(src.shiftRemindMin, base.shiftRemindMin ?? 60, 0, 720);
       if ('shiftEveAt' in src) clean.shiftEveAt = src.shiftEveAt === '' ? '' : (hhmm(src.shiftEveAt) || base.shiftEveAt || '19:00');
@@ -1550,7 +1545,8 @@ function createServer(opts){
       const prev=db.penalties.find(x=>x.id===p.id), extra=amountValue(p.extra??0);
       if(!validDate(p.date)||extra===null||!db.users.some(x=>x.id===p.adminId)) err('Проверьте сотрудника, дату и сумму.','VALIDATION');
       if(p.id&&!prev) err('Нарушение не найдено.','NOT_FOUND');
-      const rec = upsert(db.penalties, { code:p.code,adminId:p.adminId,date:p.date,extra,note:String(p.note||'').slice(0,2000),id:prev?.id||uid('pn'),createdBy:prev?.createdBy||u.id });
+      const manual=p.amount===''||p.amount==null?null:amountValue(p.amount);if(p.amount!==''&&p.amount!=null&&manual===null) err('Некорректная неустойка.','VALIDATION');
+      const rec = upsert(db.penalties, { amount:manual,code:p.code,adminId:p.adminId,date:p.date,extra,note:String(p.note||'').slice(0,2000),id:prev?.id||uid('pn'),createdBy:prev?.createdBy||u.id });
       save(); return rec;
     },
     deletePenalty({ id }, u){ payrollOnly(u); db.penalties = db.penalties.filter(x => x.id!==id); save(); return { ok:true }; },
@@ -1658,7 +1654,7 @@ function createServer(opts){
   };
 
   if (opts.extra) Object.assign(handlers, opts.extra({ get db(){ return db; }, save, err, pubUser, upsert, setPass, checkPass, syncReviewsCore, generateRecurring }));
-  const PUBLIC = ['login','register','requestReset','confirmReset','requestEmailVerification','confirmEmail', ...(opts.publicActions||[])];
+  const PUBLIC = ['login','register','requestReset','confirmReset', ...(opts.publicActions||[])];
   function callSync(action, payload, token){
     if (!db || opts.reload) load();
     const validate = (v, depth=0) => {
@@ -1780,7 +1776,7 @@ const Auth = {
   },
   logout(expired){
     if (!expired && Api.token && CONFIG.MODE==='gas') Api.call('logout').catch(() => {});
-    Api.token=''; tokenStore.del('sp_token'); S.user=null; S.bootError=''; S.data=null; S.modal=null;
+    fieldDrafts.clear();Api.token=''; tokenStore.del('sp_token'); S.user=null; S.bootError=''; S.data=null; S.modal=null;
     render(); if (expired) toast('Сессия истекла. Войдите снова.', true);
   }
 };
@@ -1886,7 +1882,7 @@ function getTabsList(){
   return [
     ['day','Чек-лист дня', over], ...(isPureSmm(S.user) ? [] : [['sched','График'], ['rep','Отчёт смены']]), ['cal','Календарь'], ...(isPureSmm(S.user) ? [] : [['stats','Статистика']]), ['pay','Выплаты'], ...(isPureSmm(S.user) ? [] : [['rev','Отзывы']]), ['guide','Гайд'], ['contacts','Контакты'],
     ...(Rules.canUseInventory(S.user) ? [['inventory','Расходники и товары']] : []),
-    ...(Rules.canSeePayroll(S.user) ? [['sal','Продажи и зарплата']] : []),
+    ...(Rules.canSeePayroll(S.user) ? [['sal','Продажи и зарплата'],['penalties','Неустойки']] : []),
     ...(Rules.canSeeFinance(S.user) ? [['fin','Финансы']] : []),
     ...(Rules.canManageTeam(S.user) ? [['team','Команда', pend]] : []),
     ...(canManageBirthdays(S.user) ? [['birthdays','Дни рождения']] : [])
@@ -1901,7 +1897,7 @@ function getTabsList(){
 const NAV_GROUPS = [
   { k:'work',  label:'Работа',     tabs:['day','sched','rep','cal'] },
   { k:'pulse', label:'Показатели', tabs:['stats','rev'] },
-  { k:'money', label:'Деньги',     tabs:['pay','sal','fin'] },
+  { k:'money', label:'Деньги',     tabs:['pay','sal','penalties','fin'] },
   { k:'know',  label:'База',       tabs:['guide','contacts','inventory'] },   /* знания студии + важные контакты */
   { k:'team',  label:'Команда',    tabs:['team','birthdays'] }
 ];
@@ -1970,7 +1966,28 @@ function updateBannersState(){
   }
 }
 
+/* Денежные поля сохраняются явно. Черновик не меняет сервер и расчёты. */
+const fieldDrafts=new Map();
+const draftSelector='[data-pr],[data-rate],[data-paymode],[data-prate],[data-pay],[data-fot],[data-fin],[data-rate-mode],[data-rate-amt],#sal-plan';
+const draftBar=()=>'<div class="note"><span id="draft-status">Изменения полей сохраняются кнопкой.</span> <button type="button" class="btn primary" data-act="save-fields">Сохранить изменения</button> <button type="button" class="btn" data-act="discard-fields">Отменить изменения</button></div>';
+function draftField(r){
+  const id=[r.id,...Object.entries(r.dataset).flat()].join('|');
+  fieldDrafts.set(id,{data:{...r.dataset},id:r.id,value:r.value,month:S.salMonth,financeMonth:S.finMonth,admin:S.salAdmin});
+  const status=document.getElementById('draft-status');if(status)status.textContent='Есть несохранённые изменения';
+}
+async function saveFieldDraft(d){
+  const r=d.data,v=d.value,number=v===''?'':Number(v);
+  if(r.pr){const [group,key]=r.pr.split('.');await Api.call('savePayroll',{month:d.month,adminId:d.admin,data:key?{[group]:{[key]:number}}:{[group]:number}});}
+  else if(r.rate)await Api.call('saveRates',{rates:{[r.rate]:v}});
+  else if(r.paymode||r.rateAmt||r.rateMode){const id=r.paymode||r.id,kind=r.paymode?'staff':r.rateAmt||r.rateMode;const cur=S.data.rates?.[kind]?.[id]||{};S.data.rates=await Api.call('saveRate',{kind,id,rate:{...cur,...(r.paymode||r.rateMode?{mode:v,...(kind==='staff'&&v==='shift'&&cur.mode!=='shift'?{amount:Number(S.data.settings?.shiftRates?.std??DEFAULT_RATES.std),shiftRateExplicit:true}:{})}:{amount:v,shiftRateExplicit:kind==='staff'})}});}
+  else if(r.prate){const kind=PAY_KINDS[r.prate].rates;const cur=S.data.rates?.[kind]?.[r.id]||{};S.data.rates=await Api.call('saveRate',{kind,id:r.id,rate:{...cur,[r.f]:v}});}
+  else if(r.pay)await Api.call('savePay',{month:d.month,key:r.pay,data:{[r.f]:v}});
+  else if(r.fot){if(r.fot.startsWith('adm:'))await Api.call('savePayroll',{month:d.financeMonth,adminId:r.fot.slice(4),data:{manual:number}});else await Api.call('savePay',{month:d.financeMonth,key:r.fot,data:{manual:v}});}
+  else if(r.fin){const [group,key]=r.fin.split('.');await Api.call('saveFinance',{month:d.financeMonth,data:key?{[group]:{[key]:number||0}}:{[group]:number||0}});}
+  else if(d.id==='sal-plan')await Api.call('savePlan',{month:d.month,amount:number||0});
+}
 function switchTab(targetView){
+  if(fieldDrafts.size){toast('Сначала сохраните или отмените изменения полей.',true);return;}
   const tabs = getTabsList();
   if (!tabs.some(t => t[0] === targetView)) targetView = 'day';
   
@@ -2014,9 +2031,9 @@ function switchTab(targetView){
 
     updateBannersState();
 
-    const views = { day:viewDay, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, fin:viewFin, birthdays:viewBirthdays };
+    const views = { day:viewDay, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, penalties:()=>`<div class="toolbar"><label>Месяц<input class="input" type="month" id="f-salmonth" value="${S.salMonth}"></label></div>`+penaltiesJournal(S.salMonth),fin:viewFin, birthdays:viewBirthdays };
     if (views[S.view]) {
-      mainEl.innerHTML = views[S.view]();
+      mainEl.innerHTML = (S.view==='sal'||S.view==='fin'?draftBar():'')+views[S.view]();
     }
     hydratePrivatePhotos();
   root.querySelectorAll('input[type=range].rng').forEach(paintRange);
@@ -2041,7 +2058,7 @@ function buildAppHtml(){
   const over = allOverdue().length; const pend = Rules.canManageTeam(S.user) ? pendingUsers().length : 0;
   const tabs = getTabsList();
   if (!tabs.some(t => t[0]===S.view)) S.view = 'day';
-  const views = { day:viewDay, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, fin:viewFin, birthdays:viewBirthdays };
+  const views = { day:viewDay, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, penalties:()=>`<div class="toolbar"><label>Месяц<input class="input" type="month" id="f-salmonth" value="${S.salMonth}"></label></div>`+penaltiesJournal(S.salMonth),fin:viewFin, birthdays:viewBirthdays };
   const unread = unreadCount();
   return `
     <header class="top">
@@ -2059,12 +2076,13 @@ function buildAppHtml(){
     ${(Number.isInteger(S.data.build) && S.data.build < CORE_BUILD) ? `<div class="banner upd" role="status"><div><b>Сервер панели старее приложения: новых функций не будет — на сервере ${S.data.build ? 'v' + S.data.build : 'версия не сообщается'}, панель ждёт v${BUILD}.</b> <span class="muted small">Проверка: откройте в браузере адрес из config.js (API_URL) — должно быть «сборка ${BUILD}». Если ответ старый: Apps Script → «Развернуть → Управление развертываниями → Изменить → Версия: Новая версия → Развернуть».</span></div></div>` : ''}
     ${pend && S.view!=='team' ? `<div class="banner info" role="status"><div><b>Новые заявки на доступ: ${pend}.</b> <span class="muted small">Сотрудник войдёт в панель только после вашего подтверждения.</span></div><button class="btn sm primary" data-act="view" data-v="team">Посмотреть</button></div>` : ''}
     ${over && ['day','cal','stats'].includes(S.view) && !S.overdueOnly ? `<div class="banner" role="alert"><div style="display:flex;align-items:center;gap:12px"><span class="dot"></span><div><b>Внимание: есть просроченные задачи — ${over}.</b> <span class="muted small">Невыполненное переносится на сегодня, пока его не закроют.</span></div></div><button class="btn sm" data-act="show-overdue">Показать просроченные</button></div>` : ''}
-    <main>${views[S.view]()}</main>
+    <main>${S.view==='sal'||S.view==='fin'?draftBar():''}${views[S.view]()}</main>
     ${bottomNav(tabs)}
     ${S.modal ? (S.modal.type==='more' ? moreSheet() : renderModal()) : ''}`;
 }
 
 function render(){
+  if(fieldDrafts.size&&S.user)return;
   if (!S.user && S.bootError && Api.token){ S._lastHtml = ''; root.innerHTML = `<div class="login"><div class="card" style="max-width:420px;margin:60px auto;text-align:center"><h3>Нет связи с сервером</h3>
     <p class="muted">${esc(S.bootError)}</p><div class="toolbar" style="justify-content:center"><button class="btn primary" data-act="boot-retry">Повторить</button><button class="btn ghost" data-act="logout">Войти заново</button></div></div></div>`; return; }
   if (!S.user){ S._lastHtml = ''; root.innerHTML = viewLogin(); return; }
@@ -2129,7 +2147,6 @@ function viewLogin(){
       <button class="btn primary" type="submit" id="fg2-btn">Сменить пароль</button>
       <button class="btn ghost" type="button" data-act="auth-mode" data-m="forgot">← Отправить код заново</button>
     </form>${foot}</div>`;
-  if (S.authMode==='verify') return `<div class="login">${brand}<form class="card" id="verify-email-form"><h2>Подтвердите email</h2><label for="ve-email">Почта</label><input class="input" type="email" id="ve-email" value="${esc(S.verifyEmail||'')}" required><label for="ve-code">Код из письма</label><input class="input" id="ve-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="one-time-code"><p class="small muted">Подтверждение почты не заменяет одобрение владельца. Код действует 15 минут.</p><button class="btn primary" type="submit">Подтвердить</button><button class="btn" type="button" data-act="verify-resend">Отправить код</button><button class="btn ghost" type="button" data-act="auth-mode" data-m="login">Ко входу</button></form>${foot}</div>`;
   if (S.authMode==='done') return `<div class="login">${brand}<div class="card"><h2 style="font-size:28px">Заявка отправлена</h2>
     <p>Владелец получил уведомление. Как только он подтвердит доступ, войдите с вашей почтой или телефоном и паролем.</p>
     <button class="btn primary" data-act="auth-mode" data-m="login">Ко входу</button></div></div>`;
@@ -2455,7 +2472,7 @@ function viewPay(){
       <div class="field"><label for="pf-r">Кому</label><select class="input" id="pf-r" required><option value="">Выберите</option><optgroup label="Сотрудники">${recips.filter(r=>!r.id.startsWith('tr')).map(r=>`<option value="${r.id}">${esc(r.label)}</option>`).join('')}</optgroup><optgroup label="Тренеры">${recips.filter(r=>r.id.startsWith('tr')).map(r=>`<option value="${r.id}">${esc(r.label)}</option>`).join('')}</optgroup></select></div>
       <div class="field"><label for="pf-month">За какой месяц платим</label><input class="input" type="month" id="pf-month" value="${periodMonth}" required><button type="button" class="btn sm ghost" data-act="pf-previous">Прошлый месяц</button><span class="small muted" style="font-weight:600">За период (в пределах месяца)</span><div class="range"><input class="input" type="date" id="pf-from" value="${mStart}" min="${mStart}" max="${mEnd}" aria-label="С" required><span>—</span><input class="input" type="date" id="pf-to" value="${mEnd}" min="${mStart}" max="${mEnd}" aria-label="По" required></div>
         <div class="chips" style="margin-top:6px"><button type="button" class="chip" data-act="pf-range" data-k="h1">1–15</button><button type="button" class="chip" data-act="pf-range" data-k="h2">16–конец</button><button type="button" class="chip" data-act="pf-range" data-k="all">Весь месяц</button></div></div>
-      <div class="field"><label for="pf-a">Сумма, ₽</label><input class="input num" id="pf-a" type="number" min="1" step="1" inputmode="numeric" required></div>
+      <div class="field"><label for="pf-role">Должность</label><select class="input" id="pf-role" required><option value="adm">Администратор</option><option value="mgr">Управляющий</option><option value="smm">СММ</option><option value="tr">Тренер</option></select><label for="pf-a">Сумма, ₽</label><input class="input num" id="pf-a" type="number" min="1" step="1" inputmode="numeric" required></div>
       <div class="field"><label for="pf-d">Дата выдачи (план)</label><input class="input" id="pf-d" type="date" value="${todayStr()}"></div>
       <div class="field" style="grid-column:span 2"><label for="pf-c">Комментарий</label><input class="input" id="pf-c" placeholder="Например: смены + 3 продажи"></div>
     </div><div class="modal-f" style="margin-top:12px"><button class="btn primary" type="submit">Подготовить конверт</button></div></form>` : '';
@@ -2466,7 +2483,7 @@ function viewPay(){
     <div class="${owner?'stats-grid':''}" style="${owner?'grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)':''}">
     <div class="card"><div class="card-h"><h3>${owner?'Журнал выплат':'Конверты'}</h3><span class="small muted">${list.length} за ${MONTHS[Number(S.payMonth.slice(5))-1].toLowerCase()}</span></div>
       <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Кому</th><th>Период</th>${owner?'<th class="r">Сумма</th>':''}<th>Выдача</th>${owner?'<th>Комментарий</th>':''}<th></th></tr></thead><tbody>
-      ${list.map(p => `<tr><td><span style="display:inline-flex;gap:8px;align-items:center">${ava(p.recipient,true)}<b>${esc(nameOf(p.recipient))}</b></span></td><td>${esc(p.periodFrom ? periodLabel(p.periodFrom, p.periodTo) : p.period)}${p.issuedAt && owner ? '<div class="small" style="color:var(--st-done)">учтено в финансах</div>' : ''}</td>
+      ${list.map(p => `<tr><td><span style="display:inline-flex;gap:8px;align-items:center">${ava(p.recipient,true)}<b>${esc(nameOf(p.recipient))}</b></span></td><td>${esc(p.periodFrom ? periodLabel(p.periodFrom, p.periodTo) : p.period)}${owner?`<form class="payout-role-form" data-id="${esc(p.id)}"><label>Должность<select class="input" name="salaryKey" required><option value="">Не указана</option>${['adm','mgr','smm','tr'].map(k=>`<option value="${k}:${p.recipient}"${p.salaryKey===k+':'+p.recipient?' selected':''}>${{adm:'Администратор',mgr:'Управляющий',smm:'СММ',tr:'Тренер'}[k]}</option>`).join('')}</select></label><button class="btn sm">Сохранить должность</button></form>`:`<div class="small">${esc(p.salaryKey?{adm:'Администратор',mgr:'Управляющий',smm:'СММ',tr:'Тренер'}[p.salaryKey.split(':')[0]]:'Должность не указана')}</div>`}${p.issuedAt && owner ? '<div class="small" style="color:var(--st-done)">учтено в финансах</div>' : ''}</td>
         ${owner?`<td class="r"><b>${money(p.amount)}</b></td>`:''}
         <td>${p.issuedAt ? `<span class="badge b-done">Выдан</span><div class="small muted">${esc(nameOf(p.issuedBy))}, ${fmtDT(p.issuedAt)}</div>` : `<span class="badge b-work">Ждёт выдачи</span><div class="small muted">план ${p.plannedDate?fmtDayShort(p.plannedDate):'—'}</div>`}</td>
         ${owner?`<td class="small">${esc(p.comment)}</td>`:''}
@@ -2991,11 +3008,11 @@ function addUserModal(m){
     <p class="small muted">Сотрудник сможет войти сразу, без подтверждения. Передайте ему логин и временный пароль — сменить пароль можно в «Команда» → «Пароль».</p>
     <div class="field"><label for="au-fio">ФИО</label><input class="input" id="au-fio" required placeholder="Фамилия Имя Отчество"></div>
     <div class="field"><span class="small muted" style="font-weight:600">Роль</span><div class="chips">${Object.entries(ROLES).map(([k,v]) => `<label class="chip${d.role===k?' on':''}"><input type="radio" name="au-role" value="${k}"${d.role===k?' checked':''} hidden>${v}</label>`).join('')}</div></div>
-    <div class="field"><span class="small muted" style="font-weight:600">Совмещает (необязательно)</span><div class="chips">${['admin','manager','smm'].map(r => `<label class="chip${d.extra.includes(r)?' on':''}"><input type="checkbox" name="au-extra" value="${r}"${d.extra.includes(r)?' checked':''} hidden>${ROLES[r]}</label>`).join('')}</div></div>
+    <div class="field"><span class="small muted" style="font-weight:600">Совмещает (необязательно)</span><div class="chips">${['admin','manager','smm','trainer'].map(r => `<label class="chip${d.extra.includes(r)?' on':''}"><input type="checkbox" name="au-extra" value="${r}"${d.extra.includes(r)?' checked':''} hidden>${ROLES[r]}</label>`).join('')}</div></div>
     <div class="grid2"><div class="field"><label for="au-ph">Телефон</label><input class="input" id="au-ph" type="tel" inputmode="tel" placeholder="+7 900 123-45-67"></div>
       <div class="field"><label for="au-em">Почта</label><input class="input" id="au-em" type="email" placeholder="name@mail.ru"></div>
       <div class="field"><label for="au-lg">Логин для входа</label><input class="input" id="au-lg" autocomplete="off" placeholder="по умолчанию — почта"></div>
-      <div class="field"><label for="au-pw">Временный пароль</label><input class="input" id="au-pw" autocomplete="new-password" value="${esc(m.pw || (m.pw = 'sp-' + Math.random().toString(36).slice(2,8)))}" required></div></div>
+      <div class="field"><label for="au-pw">Временный пароль</label><input class="input" id="au-pw" minlength="12" autocomplete="new-password" value="${esc(m.pw || (m.pw = 'Sp!'+Array.from(crypto.getRandomValues(new Uint8Array(18)),n=>'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'[n%55]).join('')))}" required></div></div>
     <div class="field"><span class="small muted" style="font-weight:600">Аватар</span>${avatarPicker(d.avatar, 'au-avatar')}</div>
     <div class="modal-f"><button type="button" class="btn" data-act="close">Отмена</button><button class="btn primary" type="submit">Добавить</button></div></form></div>`;
 }
@@ -3043,7 +3060,7 @@ function viewBirthdays(){
   const people=birthdayStaff(S.data).filter(u=>u.active&&u.status==='active').sort((a,b)=>(a.fullName||a.name).localeCompare(b.fullName||b.name,'ru'));
   return `<div class="section"><div class="toolbar"><h2>Дни рождения сотрудников</h2></div>
     <div class="card"><p class="small muted">Даты видят и редактируют владельцы и управляющий. Напоминания появляются в колокольчике и приходят в подключённые Telegram/пуш с учётом тихих часов. Возраст в уведомлениях не указывается.</p>
-    <form id="birthday-settings" class="birthday-settings"><label class="sw"><input type="checkbox" id="birthday-enabled"${enabled?' checked':''}><span>Напоминать мне</span></label><label for="birthday-days">За сколько дней</label><input class="input" id="birthday-days" type="number" min="0" max="60" step="1" value="${st.birthdayDays??7}" required><button class="btn primary" type="submit">Сохранить напоминания</button></form><p class="small muted">0 — только в день рождения; максимум 60 дней. В сам день придёт отдельное напоминание. Для 29 февраля в невисокосный год используется 28 февраля.</p></div>
+    <form id="birthday-settings" class="birthday-settings"><label class="sw"><input type="checkbox" id="birthday-enabled"${enabled?' checked':''}><span>Напоминать мне</span></label><label for="birthday-days">За сколько дней (через запятую)</label><input class="input" id="birthday-days" type="text" value="${birthdayOffsets(st).join(', ')}" required><button class="btn primary" type="submit">Сохранить напоминания</button></form><p class="small muted">Например: 7, 1. Каждый срок от 0 до 60 дней. В сам день придёт отдельное напоминание. Для 29 февраля в невисокосный год используется 28 февраля.</p></div>
     <div class="card birthday-list">${people.map(u=>`<form class="birthday-row" data-birthday="${esc(u.recordId)}" data-person-kind="${u.personKind}"><label for="bd-${esc(u.id)}"><b>${esc(u.fullName||u.name)}</b><span class="small muted">${esc(rolesOf(u).map(r=>ROLES[r]).join(' · '))}</span></label><input class="input" id="bd-${esc(u.id)}" name="birthDate" type="date" min="1900-01-01" max="${todayStr()}" value="${esc(u.birthDate||'')}" aria-label="Дата рождения ${esc(u.fullName||u.name)}"><button class="btn sm" type="submit">Сохранить</button></form>`).join('')||'<p>Сотрудников пока нет.</p>'}</div></div>`;
 }
 function userModal(m){
@@ -3085,10 +3102,11 @@ function calcPayroll(month, adminId){
   if (isEmpty(man)) return res;
   return { ...res, calcNet: res.net, net: Number(man), manualSet:true };
 }
+function payrollShiftRates(id){const global={...DEFAULT_RATES,...S.data.settings?.shiftRates};const rate=S.data.rates?.staff?.[id];if(rate?.mode==='shift'&&(rate.shiftRateExplicit||Number(rate.amount)>0)){SHIFT_KEYS.forEach(k=>global[k]=Number(rate.amount));}return global;}
 function calcPayrollRaw(month, adminId){
   const pr = ((S.data.payroll||{})[month]||{})[adminId] || { shifts:{}, kpi:{}, bonus:0 };
   // Смены берутся из графика: тип по времени, половинчатая смена — по коэффициенту
-  const rates = { ...DEFAULT_RATES, ...((S.data.settings||{}).shiftRates||{}) };
+  const rates = payrollShiftRates(adminId);
   const list = (S.data.schedule||[]).filter(x => x.adminId===adminId && x.date.slice(0,7)===month).sort((a,b) => a.date.localeCompare(b.date) || a.start.localeCompare(b.start))
     .map(x => ({ ...x, ...shiftPay(x, rates) }));
   const shifts = SHIFT_TYPES.map(t => { const l = list.filter(x => x.kind===t.k); return { ...t, pay:rates[t.k], n:l.reduce((a,x) => a+x.units, 0), whole:l.filter(x => !x.half).length, halves:l.filter(x => x.half).length, sum:l.reduce((a,x) => a+x.pay, 0) }; });
@@ -3125,7 +3143,7 @@ function calcPayrollRaw(month, adminId){
     return { pr, list, rates, adjust, worked, shifts, nShifts, fixed, sales, percent:0, salesTotal, auto, kpi, plan, best, planOk:false, eligible:false, kpiRaw:0, kpiSum:0, bonus, gross:g, pens, penRaw, penCap:pc, penApplied:pa, net:g-pa,
       advance: advOverride ?? Math.round(fixed*0.3), advanceAuto: Math.round(fixed*0.3), systematic: counted>=3, shiftMode:true, mode:'shift' }; }
   if (staffRate && staffRate.mode==='fixed'){ const amt = Number(staffRate.amount)||0;
-    return { pr, list, rates, adjust, worked, shifts, nShifts, fixed:amt, sales, percent:0, salesTotal, auto, kpi, plan, best, planOk:false, eligible:false, kpiRaw:0, kpiSum:0, bonus, gross:amt+bonus, pens, penRaw:0, penCap:0, penApplied:0, net:amt+bonus, advance: advOverride ?? Math.round(amt*0.3), advanceAuto:Math.round(amt*0.3), systematic:false, fixedMode:true, mode:'fixed' }; }
+    return { pr, list, rates, adjust, worked, shifts, nShifts, fixed:amt, sales, percent:0, salesTotal, auto, kpi, plan, best, planOk:false, eligible:false, kpiRaw:0, kpiSum:0, bonus, gross:amt+bonus, pens, penRaw, penCap:Math.floor((amt+bonus)*0.5), penApplied:Math.min(penRaw,Math.floor((amt+bonus)*0.5)), net:amt+bonus-Math.min(penRaw,Math.floor((amt+bonus)*0.5)), advance: advOverride ?? Math.round(amt*0.3), advanceAuto:Math.round(amt*0.3), systematic:false, fixedMode:true, mode:'fixed' }; }
   return { pr, list, rates, adjust, worked, shifts, nShifts, fixed, sales, percent, salesTotal, auto, kpi, plan, best, planOk, eligible, kpiRaw, kpiSum, bonus, gross, pens, penRaw, penCap, penApplied, net,
     advance: advOverride ?? Math.round(fixed*0.3), advanceAuto: Math.round(fixed*0.3), systematic: counted>=3, mode:'contract' };
 }
@@ -3133,7 +3151,7 @@ function calcPayrollRaw(month, adminId){
 function viewSal(){
   const M = S.salMonth; const admins = payrollStaff(M); const owner = isOwner(S.user);
   if (!S.salAdmin || !admins.some(a => a.id===S.salAdmin)) S.salAdmin = admins[0]?.id || '';
-  const sub = [['pay','Администраторы'], ...(owner ? [['mgr','Управляющий'],['tr','Тренеры'],['smm','СММ']] : []), ['sales','Журнал продаж'], ['pen','Неустойки']];
+  const sub = [['pay','Администраторы'], ...(owner ? [['mgr','Управляющий'],['tr','Тренеры'],['smm','СММ'],['owners','Выплаты владельцам']] : []), ['sales','Журнал продаж'], ['pen','Неустойки']];
   if (!sub.some(x => x[0]===S.salTab)) S.salTab = 'pay';
   const tab = S.salTab;
   const head = `<div class="toolbar"><h2>Продажи и зарплата</h2><span class="spacer"></span>
@@ -3141,7 +3159,8 @@ function viewSal(){
       <label class="small muted" for="f-salmonth">Месяц</label><input class="input pill" type="month" id="f-salmonth" value="${M}"></div>
     <div class="subtabs" role="tablist">${sub.map(([k,l]) => `<button class="subtab${tab===k?' on':''}" data-act="sal-tab" data-k="${k}" role="tab" aria-selected="${tab===k}">${l}</button>`).join('')}</div>`;
   let body = '';
-  if (tab==='sales') body = salesJournal(M);
+  if(tab==='owners') body=ownerDividends(M);
+  else if (tab==='sales') body = salesJournal(M);
   else if (tab==='pen') body = penaltiesJournal(M);
   else if (PAY_KINDS[tab]) body = payKindScreen(tab, M);
   else body = payrollScreen(M, admins);
@@ -3178,10 +3197,11 @@ function payPeople(kind){
     const outer = (S.data.trainers||[]).filter(t => t.active && !(t.userId && userById(t.userId))).map(t => ({ id:t.id, name:t.fullName, sub:t.note||'' }));
     return [...staffTrainers, ...outer.filter(p => !linkedIds.has(p.id))];
   }
-  if (kind==='mgr') return activeStaff().filter(u => isManager(u) && !isOwner(u)).map(u => ({ id:u.id, name:u.fullName||u.name, sub:rolesOf(u).map(r => ROLES[r].toLowerCase()).join(' + ') }));
+  if (kind==='mgr') return activeStaff().filter(u => isManager(u)).map(u => ({ id:u.id, name:u.fullName||u.name, sub:rolesOf(u).map(r => ROLES[r].toLowerCase()).join(' + ') }));
   return activeStaff().filter(u => hasRole(u,'smm')).map(u => ({ id:u.id, name:u.fullName||u.name, sub: rolesOf(u).length>1 ? 'совмещает: '+rolesOf(u).map(r => ROLES[r].toLowerCase()).join(' + ')+' — СММ оплачивается отдельно' : 'СММ' }));
 }
-const paidTo = (M, id) => (S.data.payouts||[]).filter(p => p.recipient===id && p.issuedAt && payoutMonth(p)===M).reduce((a,p) => a + (Number(p.amount)||0), 0);
+const unassignedPayouts=(M,id)=>(S.data.payouts||[]).filter(p=>p.recipient===id&&payoutMonth(p)===M&&!p.salaryKey);
+const paidTo = (M, id, salaryKey) => (S.data.payouts||[]).filter(p => p.recipient===id && (!salaryKey||p.salaryKey===salaryKey) && p.issuedAt && payoutMonth(p)===M).reduce((a,p) => a + (Number(p.amount)||0), 0);
 
 /* ---------- ШАБЛОНЫ ЗАРПЛАТ: пресеты ставок и копирование месяца ----------
    Пресет — сохранённая ставка должности (режим + сумма + % для управляющего).
@@ -3246,13 +3266,13 @@ function copyMonthModal(){
 function payKindScreen(kind, M){
   const K = PAY_KINDS[kind]; const people = payPeople(kind);
   if (!people.length) return `<div class="empty">${kind==='smm' ? 'В команде нет никого с ролью СММ. Добавьте роль во вкладке «Команда».' : kind==='mgr' ? 'Нет управляющего.' : 'Нет тренеров.'}</div>`;
-  const rows = people.map(pp => ({ pp, a:payAccrual(M, `${kind}:${pp.id}`), paid:paidTo(M, pp.id) }));
+  const rows = people.map(pp => ({ pp, a:payAccrual(M, `${kind}:${pp.id}`), paid:paidTo(M, pp.id,`${kind}:${pp.id}`) }));
   const total = rows.reduce((x,r) => x + r.a.sum, 0), paid = rows.reduce((x,r) => x + r.paid, 0);
   const unitsCol = kind!=='mgr';
   return `<div class="card"><div class="card-h"><h3>${K.title} · ${monthName(M).toLowerCase()}</h3><span class="small muted">начислено ${money(total)} · выдано ${money(paid)}</span></div>
     ${presetBar(PRESET_KIND_OF[kind] || kind)}
     <div class="tbl-wrap"><table class="tbl pay-tbl"><thead><tr><th>Сотрудник</th><th>Как платим</th><th class="r">Ставка, ₽</th>${kind==='mgr'?'<th class="r">% от выручки</th>':''}${unitsCol?`<th class="r">${K.unit}</th>`:''}<th class="r">Премия</th><th class="r">Сумма вручную</th><th class="r">Начислено</th><th class="r">Выдано</th><th></th></tr></thead><tbody>
-    ${rows.map(({pp,a,paid}) => { const showUnits = unitsCol && a.rate.mode!=='fixed'; return `<tr><td><b>${esc(pp.name)}</b>${pp.sub?`<div class="small muted">${esc(pp.sub)}</div>`:''}</td>
+    ${rows.map(({pp,a,paid}) => { const showUnits = unitsCol && a.rate.mode!=='fixed'; return `<tr><td><b>${esc(pp.name)}</b>${pp.sub?`<div class="small muted">${esc(pp.sub)}</div>`:''}${unassignedPayouts(M,pp.id).length?'<p class="small">Есть прежние конверты без должности. Уточните их во вкладке «Выплаты», прежде чем создавать новую выплату.</p>':''}</td>
       <td><select class="input pill" data-prate="${kind}" data-id="${pp.id}" data-f="mode" aria-label="Как платим ${esc(pp.name)}">${Object.entries(K.modes).map(([k,v]) => `<option value="${k}"${a.rate.mode===k?' selected':''}>${v}</option>`).join('')}</select></td>
       <td class="r"><input class="input num money-in" type="number" min="0" step="100" inputmode="numeric" data-prate="${kind}" data-id="${pp.id}" data-f="amount" value="${a.rate.amount||''}" placeholder="0" aria-label="Ставка ${esc(pp.name)}"></td>
       ${kind==='mgr' ? `<td class="r">${a.rate.mode==='params' ? `<input class="input num" style="width:70px" type="number" min="0" max="100" step="0.5" data-prate="mgr" data-id="${pp.id}" data-f="pct" value="${a.rate.pct||''}" placeholder="0" aria-label="Процент от выручки"><div class="small muted">выручка ${money(a.revenue)}</div>` : '—'}</td>` : ''}
@@ -3260,7 +3280,7 @@ function payKindScreen(kind, M){
       <td class="r"><input class="input num money-in" style="width:96px" type="number" min="0" step="100" inputmode="numeric" data-pay="${a.key}" data-f="bonus" value="${a.bonus||''}" placeholder="0" aria-label="Премия"></td>
       <td class="r"><input class="input num money-in" type="number" min="0" step="100" inputmode="numeric" data-pay="${a.key}" data-f="manual" value="${a.manual??''}" placeholder="${a.calc}" aria-label="Сумма вручную"></td>
       <td class="r"><b>${money(a.sum)}</b>${a.manual!==null?'<div class="small muted">вручную</div>':''}</td><td class="r">${paid?money(paid):'—'}</td>
-      <td class="r">${a.sum > paid ? `<button class="btn sm" data-act="pay-out" data-key="${a.key}">Выплатить ${money(a.sum - paid)}</button>` : ''}</td></tr>`; }).join('')}
+      <td class="r">${a.sum > paid && !unassignedPayouts(M,pp.id).length ? `<button class="btn sm" data-act="pay-out" data-key="${a.key}">Выплатить ${money(a.sum - paid)}</button>` : ''}</td></tr>`; }).join('')}
     <tr class="sum"><td colspan="6">Итого</td><td class="r">${money(total)}</td><td class="r">${money(paid)}</td><td></td></tr></tbody></table></div>
     <p class="small muted">${kind==='tr' ? 'За занятие: ставка × количество занятий. ' : kind==='smm' ? 'За публикацию: ставка × количество публикаций. ' : 'Оклад + процент от выручки студии за месяц (продажи из журнала + ручные доходы из «Финансов»). '}«Сумма вручную» заменяет расчёт — её же можно ввести в «Финансах», суммы совпадают автоматически.${kind==='smm'?' Если человек совмещает СММ с другой ролью, за СММ платится отдельно от основной должности.':''}</p></div>`;
 }
@@ -3281,17 +3301,17 @@ function payrollScreen(M, admins){
   const canRates = Rules.canEditSchedule(S.user);
   const shiftsCard = `<div class="card"><div class="card-h"><h3>1. Смены — из графика</h3><button class="btn sm" data-act="view" data-v="sched">Открыть график</button></div>
     <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Тип смены</th><th class="r">Ставка</th><th class="r">Целых</th><th class="r">Половин</th><th class="r">Сумма</th></tr></thead><tbody>
-      ${c.shifts.map(t => `<tr><td><b>${t.name}</b><div class="small muted">${t.time}</div></td><td class="r">${money(t.pay)}</td><td class="r">${t.whole||'—'}</td><td class="r">${t.halves||'—'}</td><td class="r"><b>${t.sum?money(t.sum):'—'}</b></td></tr>`).join('')}
+      ${(c.shiftMode&&(S.data.rates?.staff?.[cur.a.id]?.shiftRateExplicit||Number(S.data.rates?.staff?.[cur.a.id]?.amount)>0)?[{name:'Фикс за смену',time:'по графику',pay:c.rates.std,whole:c.list.filter(x=>!x.half).length,halves:c.list.filter(x=>x.half).length,sum:c.fixed-c.adjust}]:c.shifts).map(t => `<tr><td><b>${t.name}</b><div class="small muted">${t.time}</div></td><td class="r">${money(t.pay)}</td><td class="r">${t.whole||'—'}</td><td class="r">${t.halves||'—'}</td><td class="r"><b>${t.sum?money(t.sum):'—'}</b></td></tr>`).join('')}
     </tbody></table></div>
     ${c.list.length ? `<details class="hist-d" style="margin-top:8px"><summary class="small">Все смены месяца · ${c.list.length} (прошло ${c.worked})</summary><div class="shift-days">${c.list.map(x => `<span class="sd${x.date>todayStr()?' future':''}" title="${SHIFT_TYPES.find(t=>t.k===x.kind).name}${x.half?', половина смены':''}">${fmtDayShort(x.date)} · ${x.start}–${x.end}${x.half?' · ½':''}</span>`).join('')}</div></details>` : '<p class="small muted">В графике на этот месяц смен нет.</p>'}
     <div class="grid2" style="margin-top:10px"><div class="field"><label for="pr-adj">Корректировка фиксированной части, ₽</label><input class="input num" id="pr-adj" type="number" step="100" inputmode="numeric" data-pr="shiftAdjust" value="${c.adjust||''}" placeholder="0 — без корректировки"${canRates?'':' disabled'}></div></div>
-    <div class="sum-line"><span>Смен за месяц: <b>${String(c.nShifts).replace('.',',')}</b>${c.nShifts<KPI_MIN_SHIFTS?` · для KPI нужно не меньше ${KPI_MIN_SHIFTS}`:''}</span><span>Фиксированная часть: <b>${money(c.fixed)}</b></span></div>
+    <div class="sum-line"><span>Смен за месяц: <b>${String(c.nShifts).replace('.',',')}</b>${c.mode==='contract'&&c.nShifts<KPI_MIN_SHIFTS?` · для KPI нужно не меньше ${KPI_MIN_SHIFTS}`:''}</span><span>Фиксированная часть: <b>${money(c.fixed)}</b></span></div>
     <p class="small muted">Тип считается по времени: начало раньше 08:30 — расширенное утро, конец позже 21:30 — расширенный вечер, оба — полный период. Половина смены оплачивается по коэффициенту ${String(c.rates.halfFactor).replace('.',',')}. Если доплату не положено платить (не было записи на 08:00 / 21:00), поменяйте время или тип смены в графике.</p></div>`;
-  const ratesCard = canRates ? `<div class="card"><div class="card-h"><h3>Ставки за смену</h3><span class="small muted">для всех администраторов</span></div>
+  const ratesCard = canRates && c.mode==='contract' ? `<div class="card"><div class="card-h"><h3>Ставки за смену</h3><span class="small muted">для всех администраторов</span></div>
     ${presetBar('staff')}
     <div class="rates">${SHIFT_TYPES.map(t => `<label><span>${t.name}<span class="small muted"> ${t.time}</span></span><input class="input num" type="number" min="0" step="50" inputmode="numeric" data-rate="${t.k}" value="${c.rates[t.k]}"></label>`).join('')}
       <label><span>Половина смены, доля от ставки</span><input class="input num" type="number" min="0" max="1" step="0.05" data-rate="halfFactor" value="${c.rates.halfFactor}"></label></div>
-    <p class="small muted">По договору: 2 000 / 2 300 / 2 350 / 2 650 ₽. Изменения сразу пересчитывают зарплату за все месяцы, где нет ручной корректировки.</p></div>` : '';
+    <p class="small muted">По договору: 2 000 / 2 300 / 2 350 / 2 650 ₽. Сохранённые изменения пересчитывают зарплату за все месяцы, где нет ручной корректировки.</p></div>` : '';
   const pctCard = `<div class="card"><div class="card-h"><h3>2. Процент с продаж</h3><button class="btn sm" data-act="sale-edit" data-id="" data-seller="${cur.a.id}">+ Продажа</button></div>
     ${c.sales.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Дата</th><th>Что продано</th><th>Клиент</th><th class="r">Сумма</th><th class="r">%</th><th class="r">Админу</th></tr></thead><tbody>
       ${c.sales.map(s => `<tr data-act="sale-edit" data-id="${s.id}" class="pick"><td class="num">${fmtDayShort(s.date)}</td><td>${esc(PRODUCT[s.product]?.name||s.product)}${s.c.note?`<div class="small" style="color:var(--st-work)">${esc(s.c.note)}</div>`:''}</td>
@@ -3320,8 +3340,8 @@ function payrollScreen(M, admins){
     `<label class="seg-i${c.mode===k?' on':''}"><input type="radio" name="paymode" value="${k}" data-paymode="${cur.a.id}"${c.mode===k?' checked':''}${k==='fixed'&&!owner?' disabled':''} hidden>${k==='contract'?'По договору':k==='shift'?'Только фикс за смену':'Фикс в месяц'}</label>`).join('')}</div>
     <span class="small muted">${c.mode==='contract'?'Смены + процент с продаж + KPI − неустойки.':c.mode==='shift'?'Только оплата смен из графика (+ премия − неустойки), без процентов и KPI.':`Одна сумма в месяц — ${money(c.fixed)}; задаётся во вкладке «Ставки».`}</span></div>`;
   const totalCard = `<div class="card total-card"><div class="card-h"><h3>Итого · ${esc(cur.a.fullName||cur.a.name)}</h3><span class="small muted">${monthName(M)}</span></div>
-    ${modeCtl}
-    <dl class="totals"><dt>Фиксированная часть</dt><dd>${money(c.fixed)}</dd><dt>Процент с продаж</dt><dd>${money(c.percent)}</dd><dt>KPI</dt><dd>${money(c.kpiSum)}</dd>
+    ${modeCtl}${c.mode!=='contract'&&owner?`<label>Ставка ${c.mode==='shift'?'за смену':'за месяц'}, ₽<input class="input" type="number" min="0" data-rate-amt="staff" data-id="${cur.a.id}" value="${c.mode==='shift'?c.rates.std:S.data.rates?.staff?.[cur.a.id]?.amount??''}"></label>`:''}
+    <dl class="totals"><dt>Фиксированная часть</dt><dd>${money(c.fixed)}</dd>${c.mode==='contract'?`<dt>Процент с продаж</dt><dd>${money(c.percent)}</dd><dt>KPI</dt><dd>${money(c.kpiSum)}</dd>`:''}
       <dt><label for="pr-bonus">Разовая премия (п. 3.5)</label></dt><dd><input class="input num" id="pr-bonus" type="number" min="0" step="100" inputmode="numeric" data-pr="bonus" value="${c.bonus||''}" placeholder="0" style="max-width:140px;text-align:right"></dd>
       <dt>Неустойки</dt><dd style="color:var(--st-over)">${c.penApplied?'−'+money(c.penApplied):'0 ₽'}</dd>
       ${owner || c.manualSet ? `<dt><label for="pr-man">Сумма вручную</label><div class="small muted">${c.manualSet?`заменяет расчёт ${money(c.calcNet)}`:'пусто — считается по договору'}</div></dt><dd><input class="input num" id="pr-man" type="number" min="0" step="100" inputmode="numeric" data-pr="manual" value="${c.manualSet?c.net:''}" placeholder="${c.calcNet??c.net}" style="max-width:140px;text-align:right"${owner?'':' disabled'}></dd>` : ''}
@@ -3331,9 +3351,17 @@ function payrollScreen(M, admins){
       <dt>Остаток после аванса</dt><dd>${money(Math.max(0, c.net - c.advance))}</dd></dl>
     ${c.advance > c.net ? '<div class="note warn">Аванс больше суммы к начислению — проверьте.</div>' : ''}
     <p class="small muted">Окончательный расчёт — до 10-го следующего месяца после подписания акта.</p>
-    ${owner ? `<div class="modal-f"><button class="btn" data-act="sal-payout" data-kind="advance">Выплатить аванс ${money(c.advance)}</button><button class="btn primary" data-act="sal-payout" data-kind="final">Выплатить остаток ${money(Math.max(0, c.net - c.advance))}</button></div>` : '<p class="small muted">Создать выплату может владелец.</p>'}</div>`;
-  const fixedNote = c.fixedMode ? `<div class="note warn">${esc(cur.a.name)} получает фикс ${money(c.fixed)} в месяц — смены, проценты и KPI ниже показаны для справки и в сумму не входят.</div>` : c.shiftMode ? `<div class="note warn">${esc(cur.a.name)}: только фикс за смену — проценты и KPI ниже показаны для справки и в сумму не входят.</div>` : '';
-  return summary + `<div class="toolbar">${pickers}</div>${fixedNote}<div class="sal-grid"><div class="sal-col">${shiftsCard}${pctCard}${kpiCard}${penCard}</div><div class="sal-side">${totalCard}${ratesCard}</div></div>`;
+    ${owner ? `<div class="modal-f"><button class="btn" data-act="sal-payout" data-kind="advance">Выплатить аванс ${money(c.advance)}</button><button class="btn primary" data-act="sal-payout" data-kind="final">Выплатить остаток ${money(Math.max(0, c.net - c.advance))}</button></div>` : `<div class="card"><h4>Конверты к выдаче</h4>${(S.data.payouts||[]).filter(p=>p.recipient===cur.a.id&&(!p.salaryKey||p.salaryKey==='adm:'+cur.a.id)&&!p.issuedAt&&payoutMonth(p)===M).map(p=>`<button class="btn" data-act="issue" data-id="${esc(p.id)}">Выдать конверт · ${esc(p.period||'')}</button>`).join('')||'<p>Нет подготовленных конвертов. Создать выплату может владелец.</p>'}</div>`}</div>`;
+  const fixedNote = c.fixedMode ? `<div class="note warn">${esc(cur.a.name)} получает фикс ${money(c.fixed)} в месяц — смены, проценты и KPI не начисляются.</div>` : c.shiftMode ? `<div class="note warn">${esc(cur.a.name)}: только фикс за смену — проценты и KPI не начисляются.</div>` : '';
+  return summary + `<div class="toolbar">${pickers}</div>${fixedNote}<div class="sal-grid"><div class="sal-col">${shiftsCard}${c.mode==='contract'?pctCard+kpiCard:''}${penCard}</div><div class="sal-side">${totalCard}${ratesCard}</div></div>`;
+}
+
+function ownerDividends(M){
+  if(!isOwner(S.user))return '<p>Нет доступа.</p>';
+  const rows=S.data.finance?.[M]?.ownerOps||[];
+  return `<div class="card"><h3>Выплаты владельцам · ${monthName(M)}</h3><p>Дивиденды учитываются в финансах отдельно от зарплаты по должностям.</p>
+  <form class="fin-add" data-kind="ownerOps" data-month="${M}"><input name="type" type="hidden" value="div"><input name="name" type="hidden" value="Дивиденды"><select class="input" name="owner" aria-label="Владелец">${activeStaff().filter(isOwner).map(u=>`<option value="${u.id}">${esc(u.fullName||u.name)}</option>`).join('')}</select><input class="input" name="date" type="date" value="${M===todayStr().slice(0,7)?todayStr():M+'-01'}" required><input class="input" name="amount" type="number" min="0.01" step="0.01" placeholder="Сумма, ₽" required><button class="btn primary" type="submit">Сохранить выплату дивидендов</button></form>
+  ${rows.filter(x=>x.type==='div').map(x=>`<p>${esc(x.date)} · ${esc(nameOf(x.owner))} · ${money(x.amount)}</p>`).join('')}</div>`;
 }
 
 function salesJournal(M){
@@ -3395,7 +3423,7 @@ function penaltyModal(m){
     <div class="field"><label for="pf-code">Нарушение (Приложение № 2)</label><select class="input" id="pf-code" required><option value="">Выберите пункт</option>
       ${Object.entries(PEN_CATS).map(([n,name]) => `<optgroup label="${n}. ${name}">${PENALTIES.filter(x => x.cat===Number(n)).map(x => `<option value="${x.code}"${p.code===x.code?' selected':''}>${x.code} ${esc(x.text)}</option>`).join('')}</optgroup>`).join('')}</select></div>
     ${item && item.extra ? `<div class="field"><label for="pf-extra">Сумма ущерба, ₽ (недостача, замена замков, 50% ставки тренеру)</label><input class="input num" id="pf-extra" type="number" min="0" step="100" inputmode="numeric" value="${p.extra||''}"></div>` : ''}
-    <div class="field"><label for="pf-note">Обстоятельства и доказательства</label><textarea class="input" id="pf-note" rows="2" placeholder="Скриншот, запись камеры, данные CRM, объяснение администратора">${esc(p.note)}</textarea></div>
+    <div class="field"><label for="pf-amount">Сумма неустойки, ₽ (пусто — по справочнику)</label><input class="input" id="pf-amount" type="number" min="0" max="1000000000" step="0.01" value="${p.amount??''}"></div><div class="field"><label for="pf-note">Обстоятельства и доказательства</label><textarea class="input" id="pf-note" rows="2" placeholder="Скриншот, запись камеры, данные CRM, объяснение администратора">${esc(p.note)}</textarea></div>
     ${item ? `<div class="note">Первичная — ${money(item.first)}, повторная — ${item.repeat===null?'расторжение договора':money(item.repeat||item.first)}. ${item.cat===1?'Категория 1: с первого раза.':'Категории 2–6: первый раз — устное замечание.'}</div>` : ''}
     <div class="modal-f">${p.id?`<button type="button" class="btn danger" data-act="pen-del" data-id="${p.id}">Удалить</button>`:''}<span class="spacer"></span><button type="button" class="btn" data-act="close">Отмена</button><button class="btn primary" type="submit">Сохранить</button></div></form></div>`;
 }
@@ -3501,7 +3529,7 @@ function viewFin(){
   const fotHtml = roleOrder.map(role => { const rows = c.fotRows.filter(r => r.role===role); if (!rows.length) return '';
     const body = rows.map(r => `<tr><td>${esc(r.name)}<div class="small muted">${esc(r.how)}${r.manual!==null?' · сумма введена вручную':''}</div></td>
       <td class="r"><input class="input num money-in" type="number" min="0" step="100" inputmode="numeric" data-fot="${r.key}" value="${r.manual??''}" placeholder="${r.calc}" aria-label="Начислено: ${esc(r.name)}, ${role.toLowerCase()}"></td>
-      <td class="r"><b>${money(r.sum)}</b></td><td class="r">${c.paid[r.pid]?money(c.paid[r.pid]):'—'}</td></tr>`).join('');
+      <td class="r"><b>${money(r.sum)}</b></td><td class="r">${paidTo(M,r.pid,r.key)?money(paidTo(M,r.pid,r.key)):'—'}${unassignedPayouts(M,r.pid).length?'<div class="small">Есть конверты без должности</div>':''}</td></tr>`).join('');
     const sum = rows.reduce((a,r) => a+r.sum, 0);
     return role==='Тренер' ? `<tr><td colspan="4"><details class="inline-d"${S.finOpen?' open':''}><summary>Тренеры · ${rows.length} · начислено ${money(sum)}</summary><div class="tbl-wrap"><table class="tbl fin"><tbody>${body}</tbody></table></div></details></td></tr>`
       : `<tr class="grp"><td colspan="4">${role==='Администратор'?'Администраторы':role==='СММ'?'СММ':role}</td></tr>${body}`; }).join('');
@@ -3600,7 +3628,7 @@ function viewSched(){
       <span class="d num">${d}<em>${DOW[dow]}</em></span>${list.map(x => shiftChip(x, true)).join('')}${barHtml(list)}${!list.length?`<span class="none">${past?'—':can?'поставить':'нет смены'}</span>`:''}</${can?'button':'div'}>`);
   }
   const admins = shiftStaff().filter(u => isAdminRole(u) || (S.data.schedule||[]).some(x => x.adminId===u.id && x.date.slice(0,7)===M));
-  const sums = admins.map(a => { const l = (S.data.schedule||[]).filter(x => x.adminId===a.id && x.date.slice(0,7)===M).map(x => ({ ...x, ...shiftPay(x, rates) }));
+  const sums = admins.map(a => { const l = (S.data.schedule||[]).filter(x => x.adminId===a.id && x.date.slice(0,7)===M).map(x => ({ ...x, ...shiftPay(x, payrollShiftRates(a.id)) }));
     return { a, n:l.reduce((s,x)=>s+x.units,0), hours:l.reduce((s,x)=>s+x.hours,0), pay:l.reduce((s,x)=>s+x.pay,0), halves:l.filter(x=>x.half).length }; });
   const todayList = shiftsOn(T);
   const maxN = Math.max(1, ...sums.map(r => r.n));
@@ -3637,7 +3665,7 @@ function shiftsModal(m){
   const rates = { ...DEFAULT_RATES, ...((S.data.settings||{}).shiftRates||{}) };
   const rows = m.rows;
   return `<div class="overlay" data-act="close-bg"><div class="modal" style="max-width:720px"><div class="modal-h"><h3>Смены · ${fmtDay(m.date)}, ${DOW_FULL[parseYmd(m.date).getDay()]}</h3>${closeX}</div>
-    ${rows.length ? rows.map((r,i) => { const sp = shiftPay(r, rates); return `<div class="sh-row">
+    ${rows.length ? rows.map((r,i) => { const sp = shiftPay(r, payrollShiftRates(r.adminId)); return `<div class="sh-row">
       <div class="field"><label for="sr-a-${i}">Кто на смене</label><select class="input" id="sr-a-${i}" data-sr="${i}" data-k="adminId">${shiftStaff().map(a => `<option value="${a.id}"${r.adminId===a.id?' selected':''}>${esc(a.name)} · ${rolesOf(a).map(x => ROLES[x].toLowerCase()).join(' + ')}</option>`).join('')}</select></div>
       <div class="field"><label for="sr-s-${i}">С</label><input class="input" type="time" id="sr-s-${i}" data-sr="${i}" data-k="start" value="${r.start}" step="900"></div>
       <div class="field"><label for="sr-e-${i}">До</label><input class="input" type="time" id="sr-e-${i}" data-sr="${i}" data-k="end" value="${r.end}" step="900"></div>
@@ -3811,7 +3839,7 @@ function notifySetModal(){
       <div class="toolbar" style="margin-top:4px">${st.tgChatId ? '<span class="tag">✓ Telegram подключён</span>' : '<span class="small muted">Telegram ещё не подключён</span>'}
         <button type="button" class="btn sm" data-act="tg-link">${st.tgChatId ? 'Подключить заново' : 'Подключить Telegram'}</button></div></div>
     <div class="field"><span class="small muted" style="font-weight:600">О чём сообщать</span>${TYPES.map(([k,l]) => `<label class="sw"><input type="checkbox" data-nt="${k}"${(k==='birthday'?ty[k]!==false:ty[k])?' checked':''}><span>${l}</span></label>`).join('')}</div>
-    ${canManageBirthdays(S.user)?`<div class="field"><label for="nt-birthday-days">Напоминать о дне рождения за дней</label><input class="input" id="nt-birthday-days" type="number" min="0" max="60" step="1" value="${st.birthdayDays??7}"><span class="small muted">От 0 до 60; 0 — только в день рождения. Напоминание также придёт в сам день.</span></div>`:''}
+    ${canManageBirthdays(S.user)?`<div class="field"><label for="nt-birthday-days">Напоминать о дне рождения за дней (через запятую)</label><input class="input" id="nt-birthday-days" type="text" value="${birthdayOffsets(st).join(', ')}"><span class="small muted">Например: 7, 1. Каждый срок от 0 до 60 дней. Напоминание также придёт в сам день.</span></div>`:''}
     <div class="grid3"><div class="field"><label for="nt-rem">Напомнить о дедлайне за</label><select class="input" id="nt-rem">${[15,30,60,120,180].map(n => `<option value="${n}"${Number(st.remindMin)===n?' selected':''}>${n<60?n+' мин':n/60+' ч'}</option>`).join('')}</select></div>
       <div class="field"><label for="nt-qf">Тихие часы с</label><input class="input" id="nt-qf" type="time" value="${st.quietFrom||''}"></div><div class="field"><label for="nt-qt">до</label><input class="input" id="nt-qt" type="time" value="${st.quietTo||''}"></div></div>
     ${onShift ? `<div class="field shift-rem"><span class="small muted" style="font-weight:600">Напоминание до выхода на смену</span>
@@ -4141,10 +4169,10 @@ root.addEventListener('click', e => {
   const el = e.target.closest('[data-act]'); if (!el) return;
   const act = el.dataset.act, id = el.dataset.id;
   if (act==='close-bg' && e.target!==el) return;
+  if(fieldDrafts.size&&!['save-fields','discard-fields','logout','nav-group'].includes(act)){toast('Сначала сохраните или отмените изменения.',true);return;}
   switch(act){
     /* вход и регистрация */
     case 'pick-login': S.loginPick = el.dataset.l; render(); document.getElementById('lg-btn')?.focus(); break;
-    case 'verify-resend': run(async()=>{S.verifyEmail=document.getElementById('ve-email').value;await Api.call('requestEmailVerification',{email:S.verifyEmail});toast('Если заявка существует, код отправлен. Повторная отправка доступна через минуту.');});break;
     case 'auth-mode': S.authMode = el.dataset.m; render(); break;
     case 'logout': Auth.logout(); break;
     case 'boot-retry': S.bootError=''; run(async () => { await loadAll(); }); break;
@@ -4247,6 +4275,8 @@ root.addEventListener('click', e => {
     case 'dl-csv': try { downloadBlob(csvFor(el.dataset.kind), el.dataset.kind==='stats'?`statistika_${S.date}.csv`:`otchet_zadachi_${S.date}.csv`, 'text/csv;charset=utf-8'); toast('CSV сформирован'); } catch(err){ toast('Скачивание заблокировано. Используйте «Скопировать CSV».', true); } break;
     case 'dl-pdf': run(() => downloadPdf(el.dataset.kind), 'PDF сформирован'); break;
     /* выплаты, отзывы, гайд */
+    case 'save-fields': run(async()=>{const controls=[...root.querySelectorAll(draftSelector)];controls.forEach(r=>r.disabled=true);try{for(const [key,d] of [...fieldDrafts]){await saveFieldDraft(d);if(fieldDrafts.get(key)===d)fieldDrafts.delete(key);}await loadAll();}finally{controls.forEach(r=>r.disabled=false);}},'Изменения сохранены');break;
+    case 'discard-fields': fieldDrafts.clear();S._lastHtml='';render();break;
     case 'issue': run(async () => { const p = await Api.call('issuePayout', { id }); replaceIn(S.data.payouts, p); render(); toast(isOwner(S.user) && p.amount ? `Конверт выдан — ${money(p.amount)} учтено в финансах за ${monthName(payoutMonth(p)).toLowerCase()}` : 'Отмечено: конверт выдан'); }); break;
     case 'del-pay': S.modal = { type:'confirm', title:'Удалить выплату?', text:'Запись исчезнет из журнала.', on: async () => { await Api.call('deletePayout', { id }); S.data.payouts = S.data.payouts.filter(x => x.id!==id); toast('Выплата удалена'); } }; render(); break;
     case 'rev-filter': S.revFilter = el.dataset.k; render(); break;
@@ -4302,7 +4332,7 @@ root.addEventListener('click', e => {
     case 'user-edit': S.modal = { type:'user', id }; render(); break;
     case 'trainer-edit': S.modal = { type:'trainer', id }; render(); document.getElementById('trf-n')?.focus(); break;
     /* продажи и зарплата */
-    case 'sal-tab': S.salTab = el.dataset.k; render(); break;
+    case 'sal-tab': if(fieldDrafts.size){toast('Сначала сохраните изменения.',true);break;} S.salTab = el.dataset.k;if(S.salTab==='owners'&&!S.data.finance?.[S.salMonth]){run(async()=>{S.data.finance=await Api.call('getFinance',{month:S.salMonth});render();});}else render();break;
     /* ---------- Шаблоны зарплаты: пресеты ставок и копирование месяца ---------- */
     case 'preset-edit': if (!(isOwner(S.user) || isManager(S.user))){ toast('Пресеты ставок доступны владельцу и управляющему', true); break; }
       S.modal = { type:'preset', kind:el.dataset.kind||'staff', id:el.dataset.id||'', prefill:presetPrefill(el.dataset.kind||'staff') }; render(); break;
@@ -4317,14 +4347,14 @@ root.addEventListener('click', e => {
         on: async () => { const r = await Api.call('deleteRatePreset', { id }); S.data.ratePresets = r.presets; S.modal = { type:'preset', kind:el.dataset.kind, id:'', prefill:presetPrefill(el.dataset.kind) }; toast('Пресет удалён'); } }; render(); break;
     case 'copy-month': if (!(isOwner(S.user) || isManager(S.user))){ toast('Копировать месяц может владелец или управляющий', true); break; }
       S.copyMonthFrom = ''; S.modal = { type:'copymonth' }; render(); break;
-    case 'sal-admin': S.salAdmin = id; render(); break;
+    case 'sal-admin': if(fieldDrafts.size){toast('Сначала сохраните изменения.',true);break;}S.salAdmin = id; render(); break;
     case 'sale-edit': S.modal = { type:'sale', id, seller: el.dataset.seller }; render(); break;
     case 'sale-del': S.modal = { type:'confirm', title:'Удалить продажу?', text:'Она пропадёт из расчёта зарплаты и доходов.', on: async () => { await Api.call('deleteSale', { id }); S.data.sales = S.data.sales.filter(x => x.id!==id); toast('Продажа удалена'); } }; render(); break;
     case 'pen-edit': S.modal = { type:'penalty', id, admin: el.dataset.admin }; render(); break;
     case 'pen-del': S.modal = { type:'confirm', title:'Удалить нарушение?', text:'Неустойка пересчитается.', on: async () => { await Api.call('deletePenalty', { id }); S.data.penalties = S.data.penalties.filter(x => x.id!==id); toast('Нарушение удалено'); } }; render(); break;
     case 'sal-payout': { const a = userById(S.salAdmin); const c = calcPayroll(S.salMonth, S.salAdmin); const adv = el.dataset.kind==='advance';
       const amount = adv ? c.advance : Math.max(0, c.net - c.advance); if (!(amount>0)){ toast('Сумма к выплате — 0 ₽.', true); break; }
-      run(async () => { const p = await Api.call('savePayout', { p:{ recipient:a.id, periodFrom:`${S.salMonth}-01`, periodTo: adv ? `${S.salMonth}-15` : ymd(new Date(Number(S.salMonth.slice(0,4)), Number(S.salMonth.slice(5)), 0)), amount, plannedDate: adv ? `${S.salMonth}-20` : todayStr(), comment: adv ? 'Аванс' : 'Окончательный расчёт (за вычетом аванса)' } }); S.data.payouts.push(p); render(); }, `Выплата ${money(amount)} добавлена в «Выплаты»`); break; }
+      run(async () => { const p = await Api.call('savePayout', { p:{ salaryKey:`adm:${a.id}`,recipient:a.id, periodFrom:`${S.salMonth}-01`, periodTo: adv ? `${S.salMonth}-15` : ymd(new Date(Number(S.salMonth.slice(0,4)), Number(S.salMonth.slice(5)), 0)), amount, plannedDate: adv ? `${S.salMonth}-20` : todayStr(), comment: adv ? 'Аванс' : 'Окончательный расчёт (за вычетом аванса)' } }); S.data.payouts.push(p); render(); }, `Выплата ${money(amount)} добавлена в «Выплаты»`); break; }
     /* перенос задачи */
     case 'move': S.modal = { type:'move', id, back: S.modal?.type==='task' ? S.modal.task.id : '' }; render(); break;
     case 'mv-quick': { const i = document.getElementById('mv-d'); if (i) i.value = el.dataset.d; root.querySelectorAll('[data-act=mv-quick]').forEach(c => c.classList.toggle('on', c===el)); break; }
@@ -4393,9 +4423,9 @@ root.addEventListener('click', e => {
     case 'au-avatar': S.modal.d.avatar = el.dataset.a; root.querySelectorAll('[data-act=au-avatar]').forEach(b => b.classList.toggle('on', b===el)); break;
     case 'user-add': S.modal = { type:'adduser' }; render(); document.getElementById('au-fio')?.focus(); break;
     case 'cfg-ren': S.modal = { type:'cfgren', kind:el.dataset.kind, k:el.dataset.k }; render(); document.getElementById('cr-n')?.select(); break;
-    case 'pay-out': { const key = el.dataset.key; const [, id] = key.split(':'); const M = S.salMonth; const a = payAccrual(M, key); const amount = a.sum - paidTo(M, id);
-      if (!(amount>0)) break; const last = ymd(new Date(Number(M.slice(0,4)), Number(M.slice(5)), 0));
-      run(async () => { const p = await Api.call('savePayout', { p:{ recipient:id, periodFrom:M+'-01', periodTo:last, amount, plannedDate:todayStr(), comment:`${PAY_KINDS[a.kind].title}: начисление за ${monthName(M).toLowerCase()}` } }); S.data.payouts.push(p); render(); }, `Выплата ${money(amount)} добавлена в «Выплаты»`); break; }
+    case 'pay-out': { const key = el.dataset.key; const [, id] = key.split(':'); const M = S.salMonth; const a = payAccrual(M, key); const amount = a.sum - paidTo(M, id,key);
+      if(unassignedPayouts(M,id).length){toast('Сначала укажите должность у прежних конвертов во вкладке «Выплаты».',true);break;}if (!(amount>0)) break; const last = ymd(new Date(Number(M.slice(0,4)), Number(M.slice(5)), 0));
+      run(async () => { const p = await Api.call('savePayout', { p:{ salaryKey:key,recipient:id, periodFrom:M+'-01', periodTo:last, amount, plannedDate:todayStr(), comment:`${PAY_KINDS[a.kind].title}: начисление за ${monthName(M).toLowerCase()}` } }); S.data.payouts.push(p); render(); }, `Выплата ${money(amount)} добавлена в «Выплаты»`); break; }
     case 'cfg-del': { const kind = el.dataset.kind, k = el.dataset.k; const cfg = JSON.parse(JSON.stringify(S.data.finConfig)); const item = cfg[kind].find(x => x.k===k);
       S.modal = { type:'confirm', title:`Удалить «${item?.name||''}»?`, text: kind==='income' ? 'Строка пропадёт из доходов во всех месяцах. Если к ней шли продажи из журнала, они попадут в «Прочие продажи».' : 'Статья пропадёт из расходов во всех месяцах.',
         on: async () => { cfg[kind] = cfg[kind].filter(x => x.k!==k); S.data.finConfig = await Api.call('saveFinConfig', { config:cfg }); toast('Удалено'); } }; render(); break; }
@@ -4461,6 +4491,7 @@ document.addEventListener('click', e => { if (S.navOpen && !(e.target.closest &&
 
 root.addEventListener('input', e => {
   const r = e.target;
+  if(r.matches(draftSelector)){draftField(r);return;}
   if (r.dataset.gstep!=null && S.guideDraft){ S.guideDraft.steps[Number(r.dataset.gstep)].t = r.value; return; }
   if (r.id==='gf-t' && S.guideDraft){ S.guideDraft.title = r.value; return; }
   if (r.id==='f-guide'){ S.guideQuery = r.value; const pos = r.selectionStart; render(); const n = document.getElementById('f-guide'); n.focus(); n.setSelectionRange(pos,pos); return; }
@@ -4491,6 +4522,8 @@ function syncChip(input){ if (input.type==='radio') input.closest('.chips')?.que
 
 root.addEventListener('change', e => {
   const r = e.target;
+  if(r.matches(draftSelector)){draftField(r);return;}
+  if(fieldDrafts.size){if(r.id==='f-salmonth')r.value=S.salMonth;if(r.id==='f-finmonth')r.value=S.finMonth;toast('Сохраните или отмените изменения перед переключением.',true);return;}
   if (r.closest?.('.chip') && (r.type==='radio' || r.type==='checkbox')) syncChip(r);
   if (r.name==='rg-role'){ S.regRole = r.value; return; }
   if (r.name==='au-role'){ S.modal.d.role = r.value; return; }
@@ -4531,10 +4564,10 @@ root.addEventListener('change', e => {
   if (r.name==='imp-mode'){ S.modal.mode = r.value; render(); return; }
   if (r.id==='sf-prod'){ const p = PRODUCT[r.value]; const pr = document.getElementById('sf-price'); if (p?.price && pr) pr.value = p.price; r.dispatchEvent(new Event('input', { bubbles:true })); return; }
   if (r.closest?.('#sale-form')){ r.dispatchEvent(new Event('input', { bubbles:true })); return; }
-  if (r.id==='pf-code'){ const keep = { date:document.getElementById('pf-date').value, adminId:document.getElementById('pf-adm').value, note:document.getElementById('pf-note').value };
+  if (r.id==='pf-code'){ const keep = { date:document.getElementById('pf-date').value, adminId:document.getElementById('pf-adm').value, note:document.getElementById('pf-note').value,amount:document.getElementById('pf-amount').value };
     const pid = S.modal.id; S.modal = { ...S.modal, draft:{ ...keep, code:r.value } }; render();
     const set = (id,v) => { const x = document.getElementById(id); if (x) x.value = v; }; set('pf-date', keep.date); set('pf-adm', keep.adminId); set('pf-note', keep.note); document.getElementById('pf-code').value = r.value; return; }
-  // поля расчёта зарплаты: сохраняем сразу
+  // поля расчёта зарплаты: устаревшие обработчики ниже перекрыты черновиком выше
   if (r.dataset.paymode){ const id = r.dataset.paymode; const cur = ((S.data.rates||{}).staff||{})[id] || {};
     run(async () => { S.data.rates = await Api.call('saveRate', { kind:'staff', id, rate:{ ...cur, mode:r.value } }); render(); }, r.value==='shift' ? 'Теперь только фикс за смену' : r.value==='contract' ? 'Теперь расчёт по договору' : 'Тип оплаты изменён'); return; }
   if (r.dataset.pr){ const [grp, key] = r.dataset.pr.split('.'); const val = r.value==='' ? '' : Number(r.value);
@@ -4564,7 +4597,7 @@ root.addEventListener('change', e => {
   if (r.id==='f-seller'){ S.salesSeller = r.value; render(); }
   if (r.id==='pf-month' && r.value){setPayoutPeriod(r.value);return;}
   if (r.id==='f-paymonth' && r.value){ S.payMonth = r.value; render(); }
-  if (r.id==='f-salmonth' && r.value){ S.salMonth = r.value; render(); }
+  if (r.id==='f-salmonth' && r.value){ S.salMonth = r.value;if(S.salTab==='owners'&&isOwner(S.user)){run(async()=>{S.data.finance=await Api.call('getFinance',{month:S.salMonth});render();});}else render(); }
   if (r.id==='f-finmonth' && r.value){ S.finMonth = r.value; render(); }
   if (r.id==='tf-level'){ S.modal.task = { ...S.modal.task, ...readTaskForm(), level:r.value }; render(); }
 });
@@ -4586,9 +4619,10 @@ function mergeChecklist(old, text){
 
 root.addEventListener('submit', e => {
   e.preventDefault();
-  const f = e.target; const v = id => document.getElementById(id)?.value ?? '';
+  const f = e.target;if(fieldDrafts.size){toast('Сначала сохраните или отмените изменения полей.',true);return;} const v = id => document.getElementById(id)?.value ?? '';
+  if(f.classList.contains('payout-role-form')){const salaryKey=f.elements.salaryKey.value;run(async()=>{const p=await Api.call('assignPayoutRole',{id:f.dataset.id,salaryKey});replaceIn(S.data.payouts,p);render();},'Должность сохранена');return;}
   if(f.id==='birthday-settings'){
-    run(async()=>{S.data.notify=await Api.call('saveNotify',{notify:{birthdayDays:Number(v('birthday-days')),types:{birthday:document.getElementById('birthday-enabled').checked}}});render();},'Напоминания сохранены');return;
+    run(async()=>{S.data.notify=await Api.call('saveNotify',{notify:{birthdayOffsets:v('birthday-days').split(/[,;\s]+/).filter(Boolean).map(Number),types:{birthday:document.getElementById('birthday-enabled').checked}}});render();},'Напоминания сохранены');return;
   }
   if(f.dataset.birthday){
     const id=f.dataset.birthday,birthDate=f.elements.birthDate.value,kind=f.dataset.personKind;
@@ -4621,14 +4655,13 @@ root.addEventListener('submit', e => {
     }).catch(err => { box.textContent = err.message; btn.disabled = false; btn.textContent = 'Сменить пароль'; });
     return;
   }
-  if(f.id==='verify-email-form'){run(async()=>{await Api.call('confirmEmail',{email:v('ve-email'),code:v('ve-code')});S.authMode='done';render();},'Email подтверждён');return;}
   if (f.id==='reg-form'){
     const box = document.getElementById('rg-err');
     if (v('rg-p1') !== v('rg-p2')){ box.textContent = 'Пароли не совпадают.'; return; }
     if (!document.getElementById('rg-agree').checked){ box.textContent = 'Нужно согласие на обработку персональных данных.'; return; }
     const btn = document.getElementById('rg-btn'); btn.disabled = true;
     Api.call('register', { fullName:v('rg-fio'), role: document.querySelector('input[name="rg-role"]:checked')?.value, phone:v('rg-phone'), email:v('rg-mail'), pass:v('rg-p1') })
-      .then(async r => {if(r.emailVerificationRequired){S.verifyEmail=v('rg-mail');S.authMode='verify';await Api.call('requestEmailVerification',{email:S.verifyEmail});}else S.authMode='done';render();}).catch(err => { box.textContent = err.message; btn.disabled = false; });
+      .then(() => {S.authMode='done';render();}).catch(err => { box.textContent = err.message; btn.disabled = false; });
     return;
   }
   if (f.id==='task-form'){
@@ -4689,7 +4722,7 @@ root.addEventListener('submit', e => {
     const shremEl = document.getElementById('nt-shrem');
     const sheveOff = !!document.getElementById('nt-sheve-off')?.checked;
     const sheveVal = String(v('nt-sheve')||'').trim();
-    const notify = { ...(canManageBirthdays(S.user)?{birthdayDays:Number(v('nt-birthday-days'))}:{}), push:document.getElementById('nt-push').checked, telegram:document.getElementById('nt-tg').checked, types, remindMin:Number(v('nt-rem')),
+    const notify = { ...(canManageBirthdays(S.user)?{birthdayOffsets:v('nt-birthday-days').split(/[,;\s]+/).filter(Boolean).map(Number)}:{}), push:document.getElementById('nt-push').checked, telegram:document.getElementById('nt-tg').checked, types, remindMin:Number(v('nt-rem')),
       quietFrom:v('nt-qf'), quietTo:v('nt-qt'), offDays:[...f.querySelectorAll('#nt-days input:checked')].map(i => Number(i.value)), onlyShifts: !!document.getElementById('nt-only')?.checked,
       shiftRemindMin: shremEl ? (Number(shremEl.value)||0) : 0,
       shiftEveAt: sheveOff ? '' : (/^\d{2}:\d{2}$/.test(sheveVal) ? sheveVal : '19:00') };
@@ -4697,7 +4730,7 @@ root.addEventListener('submit', e => {
     return;
   }
   if (f.id==='pay-form'){
-    run(async () => { const p = await Api.call('savePayout', { p:{ recipient:v('pf-r'), periodFrom:v('pf-from'), periodTo:v('pf-to'), amount:v('pf-a'), plannedDate:v('pf-d'), comment:v('pf-c') } }); S.data.payouts.push(p); S.payMonth=payoutMonth(p); render(); }, 'Конверт подготовлен');
+    run(async () => { const p = await Api.call('savePayout', { p:{ salaryKey:v('pf-role')+':'+v('pf-r'),recipient:v('pf-r'), periodFrom:v('pf-from'), periodTo:v('pf-to'), amount:v('pf-a'), plannedDate:v('pf-d'), comment:v('pf-c') } }); S.data.payouts.push(p); S.payMonth=payoutMonth(p); render(); }, 'Конверт подготовлен');
     return;
   }
   if (f.id==='rev-form'){
@@ -4787,7 +4820,7 @@ root.addEventListener('submit', e => {
     return;
   }
   if (f.id==='pen-form'){
-    run(async () => { const rec = await Api.call('savePenalty', { p:{ ...((S.data.penalties||[]).find(x => x.id===f.dataset.id)||{}), id:f.dataset.id||undefined, adminId:v('pf-adm'), date:v('pf-date'), code:v('pf-code'), extra:Number(v('pf-extra'))||0, note:v('pf-note').trim() } });
+    run(async () => { const rec = await Api.call('savePenalty', { p:{ ...((S.data.penalties||[]).find(x => x.id===f.dataset.id)||{}), id:f.dataset.id||undefined, adminId:v('pf-adm'), date:v('pf-date'), code:v('pf-code'), extra:Number(v('pf-extra'))||0, amount:v('pf-amount'),note:v('pf-note').trim() } });
       replaceIn(S.data.penalties, rec); S.modal=null; render(); }, 'Нарушение записано');
     return;
   }
@@ -4804,7 +4837,7 @@ root.addEventListener('submit', e => {
     const kind = f.dataset.kind; const fd = Object.fromEntries(new FormData(f).entries());
     if (!(Number(fd.amount)>0)){ toast('Укажите сумму.', true); return; }
     const item = { ...fd, amount:Number(fd.amount) };const requestId=uid('expense');
-    run(async () => { S.data.finance=await Api.call('saveFinanceItem',{month:S.finMonth,kind,item,requestId});render(); }, 'Добавлено');
+    run(async () => { S.data.finance=await Api.call('saveFinanceItem',{month:f.dataset.month||S.finMonth,kind,item,requestId});render(); }, 'Добавлено');
   }
 });
 
@@ -4829,7 +4862,7 @@ async function refreshData(){
   if (CONFIG.MODE==='gas' && S.user && S.tgPending && document.visibilityState!=='hidden'){
     try { const r = await Api.call('tgCheck'); if (r.linked){ S.tgPending = false; S.data.notify = r.notify; toast('Telegram подключён ✓'); if (S.modal?.type==='notifyset') render(); } } catch(e){}
   }
-  if (CONFIG.MODE!=='gas' || !S.user || S.busy || S.modal || document.visibilityState==='hidden') return;
+  if (CONFIG.MODE!=='gas' || !S.user || S.busy || S.modal || fieldDrafts.size || document.visibilityState==='hidden') return;
   if (document.activeElement?.matches('input,textarea,select')) return;
   try { const token=Api.token; const d = await Api.call('bootstrap'); if (token!==Api.token || !S.user || S.modal || S.busy) return; S.data = d; S.user = d.user; render(); pushNew(); } catch(e){}
 }
@@ -4880,7 +4913,7 @@ const Push = {
    Автотесты (node vm) подставляют функцию и получают доступ к внутренностям панели для проверки вёрстки и демо-сервера. */
 if (typeof window!=='undefined' && typeof window.__SP_HOOK__==='function') window.__SP_HOOK__({
   S, Api, Auth, loadAll, render, buildAppHtml, switchTab, setNavOpen, getTabsList, getNavGroups, navGroupsHtml, presetBar, presetTargets, presetPrefill,
-  views: { day:viewDay, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, fin:viewFin, birthdays:viewBirthdays },
+  views: { day:viewDay, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, penalties:()=>`<div class="toolbar"><label>Месяц<input class="input" type="month" id="f-salmonth" value="${S.salMonth}"></label></div>`+penaltiesJournal(S.salMonth),fin:viewFin, birthdays:viewBirthdays },
   modals: { preset:presetModal, copymonth:copyMonthModal, chain:()=>renderModal(), shifts:shiftsModal, notifyset:notifySetModal },
   computeNotifications, shiftStatus, durStr,
   parseOrdersCSV, calcFinance, calcPayroll, payPeople, applyCsvImport: (orders, month) => Api.call('importFinanceOrders', { month, orders }),
