@@ -24,8 +24,8 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catc
 /* ВЕРСИЯ СБОРКИ ПАНЕЛИ. Показывается на экране входа и в профиле; сервер сверяет её
    при каждом обновлении данных (bootstrap.build) и подсказывает, какая из сторон устарела.
    При публикации новой версии: увеличьте BUILD здесь, CORE_BUILD (общий с сервером) и ?v=… в index.html. */
-const BUILD = 11;
-const BUILD_NAME = 'v11 · 1 декабря 2026';
+const BUILD = 12;
+const BUILD_NAME = 'v12 · 27 декабря 2026';
 
 /* ════════════════════════════════════════════════════════════════════════
    БЛОК 1 · НАСТРОЙКИ (CONFIG)
@@ -57,7 +57,7 @@ const CONFIG = Object.assign({
 /*@CORE-START — отсюда и до @CORE-END код общий для браузера и Google Apps Script */
 /* Версия данных/протокола: панель и сервер сверяют её, чтобы подсказать, что нужно обновить.
    panel.js BUILD == Code.gs CORE_BUILD в одной поставке. */
-const CORE_BUILD = 11;
+const CORE_BUILD = 12;
 /* ════════════════════════════════════════════════════════════════════════
    БЛОК 2 · УТИЛИТЫ
    Что делает:   даты, деньги, экранирование текста — мелкие помощники для всего кода.
@@ -231,10 +231,11 @@ function defaultNotify(role){
 /* Дни рождения — без возраста в уведомлении. 29 февраля в невисокосный год
    отмечаем 28 февраля. UTC-разница дат не зависит от перехода на летнее время. */
 const canManageBirthdays = u => isOwner(u)||isManager(u);
-const validBirthday = value => value==='' || (validDate(value)&&value>='1900-01-01'&&value<=todayStr());
+const birthdayMD=value=>String(value||'').slice(-5);
+const validBirthday = value => value==='' || (typeof value==='string'&&(/^\d{2}-\d{2}$/.test(value)?validDate('2000-'+value):(validDate(value)&&value>='1900-01-01'&&value<=todayStr())));
 /* Тренеры без отдельного входа тоже сотрудники; совмещения не дублируем. */
 function birthdayStaff(db){
-  return [...(db.users||[]).map(u=>({...u,personKind:'user',recordId:u.id})),...(db.trainers||[]).filter(t=>!t.userId).map(t=>({...t,id:'trainer:'+t.id,recordId:t.id,personKind:'trainer',role:'trainer',status:t.active===false?'inactive':'active',active:t.active!==false}))];
+  return [...(db.users||[]).filter(u=>!(rolesOf(u).length===1&&hasRole(u,'trainer')&&(db.trainers||[]).some(t=>t.userId===u.id&&t.active===false))).map(u=>({...u,personKind:'user',recordId:u.id})),...(db.trainers||[]).filter(t=>!t.userId).map(t=>({...t,id:'trainer:'+t.id,recordId:t.id,personKind:'trainer',role:'trainer',status:t.active===false?'inactive':'active',active:t.active!==false}))];
 }
 /* Совместимость: прежнее число дней читаем как один срок; новые настройки допускают несколько. */
 function birthdayOffsets(settings={}){return [...new Set((Array.isArray(settings.birthdayOffsets)?settings.birthdayOffsets:[settings.birthdayDays??7]).map(Number).filter(n=>Number.isInteger(n)&&n>=0&&n<=60))].sort((a,b)=>a-b);}
@@ -244,7 +245,7 @@ function birthdayReminders(users, viewer, settings={}, today=todayStr(), schedul
   const year=Number(today.slice(0,4));
   const utc=s=>Date.UTC(Number(s.slice(0,4)),Number(s.slice(5,7))-1,Number(s.slice(8,10)));
   return users.filter(u=>u.active&&u.status==='active'&&validBirthday(u.birthDate)&&u.birthDate).flatMap(u=>{
-    const month=Number(u.birthDate.slice(5,7)),day=Number(u.birthDate.slice(8,10));
+    const month=Number(birthdayMD(u.birthDate).slice(0,2)),day=Number(birthdayMD(u.birthDate).slice(3,5));
     const atYear=y=>`${y}-${pad(month)}-${pad(Math.min(day,new Date(y,month,0).getDate()))}`;
     let date=atYear(year);if(date<today) date=atYear(year+1);
     const days=Math.round((utc(date)-utc(today))/864e5);
@@ -954,14 +955,50 @@ function createServer(opts){
         capabilities:['inventory-v1','finance-v2','task-files-v1','birthdays-v1'],   /* важные контакты видны всем ролям (редактирование — по Rules.canEditContacts) */
         build: CORE_BUILD,            /* версия сервера: панель сверяет со своей и подсказывает, кому пора обновиться */
         tasks: db.tasks.filter(t => Rules.canSeeTask(u,t)),
+        events:(db.events||[]).filter(e=>canManageBirthdays(u)||!e.archived&&db.tasks.some(t=>t.eventId===e.id&&Rules.canSeeTask(u,t))),
         templates: db.templates.filter(t => levels.includes(t.level)),
         payouts: db.payouts.map(p => Rules.seeAmounts(u) ? p : ({ ...p, amount:null, comment: '' })),
-        reviews: db.reviews, guide: db.guide, settings: db.settings, schedule: db.schedule, reports: db.reports, notify: u.notify || defaultNotify(u.role),
+        reviews: db.reviews, guide: db.guide, settings: db.settings, schedule: db.schedule, closedDays:db.closedDays||{}, reports: db.reports, notify: u.notify || defaultNotify(u.role),
         notifications: owner ? db.notifications : [],
-        ...(pay ? { sales:db.sales, payroll:db.payroll, plans:db.plans, penalties:db.penalties } : {}),
+        ...(pay ? { sales:db.sales, payroll:db.payroll, plans:db.plans, kpiPlanBonuses:db.kpiPlanBonuses||{}, penalties:db.penalties } : {}),
         ...(owner ? { finance:(ensureFinance(todayStr().slice(0,7)), db.finance), debt:db.debt, personalDebt:db.personalDebt||[], finConfig:db.finConfig, pay:db.pay||{} } : {}),
         ...(pay ? { rates: ratesFor(u), ratePresets: db.ratePresets || [] } : {})
       };
+    },
+    saveEvent({event,requestId},u){
+      if(!canManageBirthdays(u))err('События меняют владелец и управляющий.');
+      if(!event||typeof event!=='object')err('Нет данных события.','VALIDATION');
+      db.events=db.events||[];
+      if(requestId!==undefined&&!/^[A-Za-z0-9_.:@-]{1,100}$/.test(requestId))err('Неверный ключ сохранения события.','VALIDATION');
+      if(!event.id&&requestId){const repeat=db.events.find(e=>e.requestId===requestId);if(repeat)return {event:repeat,events:db.events,tasks:db.tasks.filter(t=>Rules.canSeeTask(u,t))};}
+      const old=event.id?db.events.find(e=>e.id===event.id):null;if(event.id&&!old)err('Событие не найдено.','NOT_FOUND');if(old?.archived)err('Сначала восстановите событие из архива.','VALIDATION');
+      const title=String(event.title||'').trim();if(!title||title.length>200||!validDate(event.date))err('Проверьте название и дату события.','VALIDATION');
+      const time=String(event.time||old?.time||'18:00');if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time))err('Проверьте время события.','VALIDATION');
+      const assignee=event.assignee===undefined?(old?.assignee||''):String(event.assignee);if(assignee&&!db.users.some(x=>x.id===assignee&&x.active&&x.status==='active'))err('Выберите активного ответственного.','VALIDATION');
+      const count=(value,fallback)=>{const n=Number(value??fallback??0);if(!Number.isInteger(n)||n<0||n>100000)err('Число участников должно быть от 0 до 100000.','VALIDATION');return n;};
+      // В существующем событии счётчики меняются отдельным действием: старая форма не затирает свежие данные администраторов.
+      const registered=count(old?old.registered:event.registered),interested=count(old?old.interested:event.interested);
+      const newTasks=event.newTasks??[];if(!Array.isArray(newTasks)||newTasks.length>40||newTasks.some(t=>typeof t!=='string'||!t.trim()||t.length>200))err('Не больше 40 задач, каждое название до 200 символов.','VALIDATION');
+      const at=nowIso(),e={id:old?.id||uid('ev'),rootTaskId:old?.rootTaskId||uid('t'),title,date:event.date,time,assignee,location:String(event.location??old?.location??'').slice(0,300),note:String(event.note??old?.note??'').slice(0,1000),registered,interested,archived:false,createdBy:old?.createdBy||u.id,createdAt:old?.createdAt||at,updatedBy:u.id,updatedAt:at,requestId:old?.requestId||String(requestId||'').slice(0,100)};
+      const makeTask=(title,date,parentId)=>({id:uid('t'),eventId:e.id,eventRoot:!parentId,title,desc:'',level:'team',block:'События',assignee,helper:'',start:date,due:date,dueTime:time,parentId,priority:'mid',status:'todo',progress:0,createdBy:u.id,createdAt:at,doneBy:'',doneAt:'',late:false,recurringId:'',comments:[],history:[{at,by:u.id,text:'Создана из события'}],moves:[],attachments:[],checklist:[]});
+      let root=db.tasks.find(t=>t.id===e.rootTaskId);
+      if(!root){root=makeTask(title,e.date,'');root.id=e.rootTaskId;db.tasks.push(root);}
+      if(old&&old.date!==e.date&&event.moveTasks===true){const delta=Math.round((Date.parse(e.date+'T12:00:00Z')-Date.parse(old.date+'T12:00:00Z'))/864e5);db.tasks.filter(t=>t.eventId===e.id&&!t.eventRoot&&t.status!=='done'&&t.status!=='cancel').forEach(t=>{t.due=addDays(t.due,delta);if(t.start)t.start=addDays(t.start,delta);t.history=[...(t.history||[]),{at,by:u.id,text:'Перенесена вместе с событием'}];});}
+      if(root.status==='done'){root.history=[...(root.history||[]),{at,by:u.id,text:`Параметры события изменены: ${e.title}, ${e.date}. Закрытая задача сохранена с прежней датой.`}];}
+      else Object.assign(root,{title:'Событие: '+title,due:e.date,dueTime:e.time,start:root.start&&root.start<e.date?root.start:e.date,assignee:e.assignee,desc:[e.location,e.note,`Записалось: ${registered}. Поинтересовалось: ${interested}.`].filter(Boolean).join('\n')});
+      const names=new Set(db.tasks.filter(t=>t.parentId===root.id&&!t.eventArchived).map(t=>t.title));newTasks.forEach(text=>{text=text.trim();if(!names.has(text)){db.tasks.push(makeTask(text,e.date,root.id));names.add(text);}});
+      recompute(root.id);upsert(db.events,e);save();return {event:e,events:db.events,tasks:db.tasks.filter(t=>Rules.canSeeTask(u,t))};
+    },
+    saveEventCounts({id,registered,interested},u){
+      const e=(db.events||[]).find(e=>e.id===id&&!e.archived);if(!e)err('Событие не найдено.','NOT_FOUND');const root=db.tasks.find(t=>t.id===e.rootTaskId);
+      if(!root||!Rules.canSeeTask(u,root)||!(canManageBirthdays(u)||isAdminRole(u)||isParticipant(u,root)))err('Нет доступа к участникам события.');
+      [registered,interested].forEach(n=>{if(!Number.isInteger(Number(n))||Number(n)<0||Number(n)>100000)err('Число участников от 0 до 100000.','VALIDATION');});
+      e.registered=Number(registered);e.interested=Number(interested);e.updatedBy=u.id;e.updatedAt=nowIso();if(root.status!=='done')root.desc=[e.location,e.note,`Записалось: ${e.registered}. Поинтересовалось: ${e.interested}.`].filter(Boolean).join('\n');save();return {event:e,events:(db.events||[]).filter(x=>canManageBirthdays(u)||!x.archived&&db.tasks.some(t=>t.eventId===x.id&&Rules.canSeeTask(u,t))),tasks:db.tasks.filter(t=>Rules.canSeeTask(u,t))};
+    },
+    archiveEvent({id,archived=true},u){
+      if(!canManageBirthdays(u))err('События меняют владелец и управляющий.');if(typeof archived!=='boolean')err('Неверное действие.','VALIDATION');
+      const e=(db.events||[]).find(e=>e.id===id);if(!e)err('Событие не найдено.','NOT_FOUND');
+      e.archived=archived;e.updatedBy=u.id;e.updatedAt=nowIso();db.tasks.filter(t=>t.eventId===id).forEach(t=>{if(archived){if(!t.eventArchived)t.eventArchiveStatus=t.status;t.eventArchived=true;if(t.status!=='done')t.status='cancel';}else {t.eventArchived=false;if(t.status==='cancel'&&t.eventArchiveStatus)t.status=t.eventArchiveStatus;delete t.eventArchiveStatus;}});save();return {event:e,events:db.events,tasks:db.tasks.filter(t=>Rules.canSeeTask(u,t))};
     },
     saveTask({ task }, u){
       if(!task || typeof task!=='object') err('Нет данных задачи.', 'VALIDATION');
@@ -987,9 +1024,12 @@ function createServer(opts){
         t.moves = []; t.checklist = (isOwner(u) || isManager(u)) ? normChecklist(t.checklist, t.id) : [];
         checkParent(t,u);
         if (t.status==='done'){ t.doneBy=u.id; t.doneAt=nowIso(); t.progress=100; }
+        if(t.parentId){const p=db.tasks.find(x=>x.id===t.parentId);if(p?.eventId){if(p.eventArchived)err('Сначала восстановите событие.','VALIDATION');t.eventId=p.eventId;}}
         db.tasks.push(t); recompute(t.parentId); save(); return { task:t, parent: parentFor(t.parentId,u) };
       }
       if (!Rules.canSeeTask(u, old)) err('Нет доступа к этой задаче.');
+      if(old.eventArchived)err('Сначала восстановите событие.','VALIDATION');
+      if(old.eventRoot&&['desc','title','due','dueTime','level','parentId','start','assignee'].some(k=>k in task&&task[k]!==old[k]))err('Измените параметры события во вкладке «События».','VALIDATION');
       const full = Rules.canEditTask(u, old);
       const allowed = full ? null : ['status'];
       const patch = {};
@@ -999,12 +1039,15 @@ function createServer(opts){
       if ('level' in patch && !Rules.levelsFor(u).includes(patch.level)) err('Нет доступа к этому разделу задач.');
       const t = applyTaskUpdate(u, old, patch);
       checkParent(t,u,old.parentId);
+      if(!t.eventRoot&&t.parentId!==old.parentId){const p=db.tasks.find(x=>x.id===t.parentId);if(p?.eventArchived)err('Сначала восстановите событие.','VALIDATION');t.eventId=p?.eventId||'';}
       db.tasks[db.tasks.indexOf(old)] = t;
       recompute(old.parentId); recompute(t.parentId); save();
       return { task:t, parent: parentFor(t.parentId,u), oldParent: old.parentId!==t.parentId ? parentFor(old.parentId,u) : null };
     },
     deleteTask({ id }, u){
       const t = db.tasks.find(x => x.id===id); if (!t) err('Задача не найдена.','NOT_FOUND');
+      if(t.eventArchived)err('Сначала восстановите событие.','VALIDATION');
+      if(t.eventRoot)err('Удалите событие через раздел «События» — его можно будет восстановить.','VALIDATION');
       if (!Rules.canDeleteTask(u,t)) err('Удалять задачи могут только управляющий и владелец.');
       if(db.tasks.some(c=>c.parentId===id&&!Rules.canDeleteTask(u,c))) err('Нет доступа ко всем связанным задачам.', 'FORBIDDEN');
       db.tasks.forEach(c => { if (c.parentId===id) c.parentId=''; });
@@ -1024,6 +1067,7 @@ function createServer(opts){
       let removed = 0;
       const rootId=parentId||target.id;
       const deleting=recurringId ? db.tasks.filter(x=>x.recurringId===recurringId&&x.status==='todo'&&x.due>=(deleteFutureOnly?target.due:T)) : (parentId||db.tasks.some(x=>x.parentId===target.id)) ? db.tasks.filter(x=>x.id===rootId||x.parentId===rootId) : [target];
+      if(deleting.some(x=>x.eventId))err('Удалите событие через раздел «События», а отдельную задачу — отдельно.','VALIDATION');
       if(deleting.some(x=>!Rules.canDeleteTask(u,x))) err('Нет доступа ко всем задачам этой цепочки.', 'FORBIDDEN');
       const template=recurringId&&db.templates.find(x=>x.id===recurringId);
       if(template&&!deleteFutureOnly&&(!Rules.canEditTemplates(u)||!Rules.levelsFor(u).includes(template.level))) err('Нет доступа к шаблону серии.', 'FORBIDDEN');
@@ -1055,6 +1099,7 @@ function createServer(opts){
     },
     addComment({ id, text }, u){
       const t = db.tasks.find(x => x.id===id); if (!t || !Rules.canSeeTask(u,t)) err('Задача не найдена.','NOT_FOUND');
+      if(t.eventArchived)err('Сначала восстановите событие.','VALIDATION');
       const txt = String(text||'').trim(); if (!txt) err('Напишите текст комментария.','VALIDATION');
       if (txt.length > 1000) err('Комментарий длиннее 1000 символов. Сократите.','VALIDATION');
       t.comments = [...(t.comments||[]), { id:uid('c'), at:nowIso(), by:u.id, text:txt }];
@@ -1062,6 +1107,7 @@ function createServer(opts){
     },
     deleteComment({ id, cid }, u){
       const t = db.tasks.find(x => x.id===id); if (!t || !Rules.canSeeTask(u,t)) err('Задача не найдена.','NOT_FOUND');
+      if(t.eventArchived)err('Сначала восстановите событие.','VALIDATION');
       const c = (t.comments||[]).find(x => x.id===cid); if (!c) err('Комментарий не найден.','NOT_FOUND');
       if (!Rules.canDeleteComment(u,c)) err('Удалить можно только свой комментарий.');
       t.comments = t.comments.filter(x => x.id!==cid); save(); return t;
@@ -1199,7 +1245,7 @@ function createServer(opts){
         }
         /* При связывании внешнего тренера с аккаунтом дата не должна исчезнуть. */
         if(!next.birthDate&&!('birthDate' in clean)){const source=linked.find(t=>t.birthDate&&validBirthday(t.birthDate));if(source) next.birthDate=source.birthDate;}
-        linked.forEach(t => { t.fullName = next.fullName; t.name = shortName(next.fullName); t.active = next.active!==false && next.status==='active'; });
+        linked.forEach(t => { t.fullName = next.fullName; t.name = shortName(next.fullName); t.active = !t.manuallyDisabled&&next.active!==false && next.status==='active';if(!t.active)t.inactiveAt=t.inactiveAt||nowIso();else t.inactiveAt=''; });
       } else {
         linked.forEach(t => { t.active = false; }); /* сняли совмещение — из «Тренеров» человек уходит, история начислений остаётся */
       }
@@ -1211,7 +1257,16 @@ function createServer(opts){
       if(!validBirthday(birthDate)) err('Проверьте дату рождения.','VALIDATION');
       const person=(kind==='trainer'?db.trainers:db.users).find(x=>x.id===id&&x.status!=='rejected');if(!person) err('Сотрудник не найден.','NOT_FOUND');
       if(kind==='trainer'&&person.userId) err('Укажите дату в записи связанного сотрудника.','VALIDATION');
-      person.birthDate=birthDate;save();return {id:person.id,kind,birthDate};
+      person.birthDate=birthDate;
+      // Связанные старые карточки не должны восстанавливать удалённую дату при правке сотрудника.
+      if(kind==='user')db.trainers.filter(t=>t.userId===person.id).forEach(t=>{t.birthDate=birthDate;});
+      save();return {id:person.id,kind,birthDate};
+    },
+    saveStaffColor({id,color},u){
+      if(!canManageBirthdays(u))err('Цвета меняют владелец и управляющий.');
+      const person=db.users.find(x=>x.id===id);if(!person)err('Сотрудник не найден.','NOT_FOUND');
+      if(!/^#[0-9a-f]{6}$/i.test(color||''))err('Неверный цвет.','VALIDATION');
+      person.color=color;save();return pubUser(person,isOwner(u),true);
     },
     approveUser({ id, role }, u){
       if (!Rules.canManageTeam(u)) err('Подтверждать заявки может только владелец.');
@@ -1229,20 +1284,24 @@ function createServer(opts){
       return { user:pubUser(x, true), notifications:db.notifications };
     },
     saveTrainer({ t }, u){
-      if (!Rules.canManageTeam(u)) err('Только владелец.');
+      if (!canManageBirthdays(u)) err('Тренеров меняют владелец и управляющий.');
       if (!t.fullName || !t.fullName.trim()) err('Укажите ФИО тренера.','VALIDATION');
       /* сохраняем связь с сотрудником (совмещение «тренер»), если она есть */
       const prev = db.trainers.find(x => x.id===t.id);
       if(t.id&&!prev) err('Тренер не найден.','NOT_FOUND');
-      const rec = upsert(db.trainers, { ...(prev?.userId ? { userId: prev.userId } : {}), active:t.active!==false, birthDate:prev?.birthDate||'', phone:String(t.phone||'').slice(0,32), note:String(t.note||'').slice(0,2000), id:prev?.id || uid('tr'), name:t.fullName.trim().slice(0,200), fullName:t.fullName.trim().slice(0,200) });
+      if(db.trainers.some(x=>x.id!==t.id&&String(x.fullName).trim().toLowerCase()===t.fullName.trim().toLowerCase()))err('Такой тренер уже есть, откройте его запись.','VALIDATION');
+      const rec = upsert(db.trainers, { ...(prev?.userId ? { userId: prev.userId } : {}), active:t.active!==false, manuallyDisabled:t.active===false, inactiveAt:t.active===false?(prev?.inactiveAt||nowIso()):'', birthDate:prev?.birthDate||'', phone:String(t.phone||'').slice(0,32), note:String(t.note||'').slice(0,2000), id:prev?.id || uid('tr'), name:t.fullName.trim().slice(0,200), fullName:t.fullName.trim().slice(0,200) });
       save(); return rec;
     },
     /* График: заменить все смены на дату (редактируют управляющий и владельцы) */
-    saveShifts({ date, shifts }, u){
+    saveShifts({ date, shifts, closed }, u){
       if (!Rules.canEditSchedule(u)) err('Менять график могут управляющий и владельцы.');
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(date||'')) err('Неверная дата.','VALIDATION');
+      if (!validDate(date)) err('Неверная дата.','VALIDATION');
+      if(closed!==undefined&&typeof closed!=='boolean')err('Неверный признак выходного.','VALIDATION');
+      const isClosed=closed===undefined?!!db.closedDays?.[date]:closed;
+      if(isClosed&&shifts?.length)err('В выходной день не должно быть смен. Сначала уберите смены или снимите выходной.','VALIDATION');
       if (!Array.isArray(shifts) || shifts.length > 4) err('Смен в одном дне не может быть больше четырёх.','VALIDATION');
-      const tm = /^\d{2}:\d{2}$/;
+      const tm = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
       const list = (shifts||[]).map(x => {
         const a = db.users.find(y => y.id===x.adminId); if (!a || !a.active || a.status!=='active' || !rolesOf(a).length) err('Выберите сотрудника на смену.','VALIDATION');
         if (!tm.test(x.start) || !tm.test(x.end) || x.start >= x.end) err('Проверьте время смены: начало раньше конца.','VALIDATION');
@@ -1252,7 +1311,7 @@ function createServer(opts){
       const sorted = list.slice().sort((a,b) => a.start.localeCompare(b.start));
       for (let i = 1; i < sorted.length; i++) if (sorted[i].start < sorted[i-1].end)
         err(`Одновременно на смене может быть только один человек: смены ${sorted[i-1].start}–${sorted[i-1].end} и ${sorted[i].start}–${sorted[i].end} пересекаются.`,'VALIDATION');
-      db.schedule = db.schedule.filter(x => x.date!==date).concat(list); save(); return db.schedule;
+      db.schedule = db.schedule.filter(x => x.date!==date).concat(list);db.closedDays=db.closedDays||{};if(isClosed)db.closedDays[date]=true;else delete db.closedDays[date];save();return db.schedule;
     },
     saveRates({ rates }, u){
       if (!Rules.canEditSchedule(u)) err('Ставки меняют управляющий и владельцы.');
@@ -1261,21 +1320,22 @@ function createServer(opts){
       if (rates.halfFactor!==undefined) r.halfFactor = Math.min(1, Math.max(0, Number(rates.halfFactor)||0));
       db.settings.shiftRates = r; save(); return db.settings;
     },
-    /* Отчёт смены: видят все, сдаёт и правит только тот, кто стоит в графике на эту дату.
+    /* Отчёт смены: любой вошедший активный сотрудник сдаёт и правит отчёт за выбранную дату.
        В рабочей версии Apps Script дописывает отчёт в Google Документ и кладёт фото чека в папку на Google Диске. */
     saveReport({ r }, u){
       const existingReport = db.reports.find(x=>x.date===r.date);
-      const onShift = db.schedule.some(x => x.date===r.date && x.adminId===u.id);
-      if (!onShift && !isOwner(u)) err('Отчёт за этот день может сдать только администратор, который работает в эту смену по графику.');
+      if(!validDate(r.date))err('Проверьте дату отчёта.','VALIDATION');
+      const mobifitTasksDone=r.mobifitTasksDone===undefined?(existingReport?.mobifitTasksDone||0):Number(r.mobifitTasksDone);
+      if(!Number.isInteger(mobifitTasksDone)||mobifitTasksDone<0||mobifitTasksDone>100000)err('Количество задач — целое число от 0 до 100000.','VALIDATION');
       if (!r.photo) err('Прикрепите фото чека — без него отчёт не сохранится.','VALIDATION');
       /* Безопасность: фото — только встроенное изображение, никаких посторонних данных */
       if (r.photo!==existingReport?.photo && !(opts.onReport ? /^data:image\/(?:png|jpeg|webp);base64,/.test(r.photo) : /^data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);(?:base64|utf8),/i.test(r.photo))) err('Формат фото не поддерживается. Нужен JPG или PNG.','VALIDATION');
       const fields = db.settings.reportFields || DEFAULT_REPORT_FIELDS; const values = {};
       fields.forEach(f => { const v = (r.values||{})[f.k]; values[f.k] = f.type==='text' ? String(v||'').slice(0,300) : Math.max(0, Math.round(Number(v)||0)); });
-      const dayTasks = db.tasks.filter(t => t.due===r.date && t.level==='team' && t.status!=='cancel');
+      const dayTasks = db.tasks.filter(t => t.due===r.date && t.level==='team' && t.status!=='cancel'&&!t.eventArchived);
       const old = db.reports.find(x => x.date===r.date);
-      const shiftAdmin = db.schedule.find(x => x.date===r.date)?.adminId || u.id;
-      let rec = { id: old?.id || uid('rep'), date:r.date, adminId: old?.adminId || (onShift ? u.id : shiftAdmin), values, comment:String(r.comment||'').slice(0,500),
+      const onShift = db.schedule.some(x => x.date===r.date && x.adminId===u.id);
+      let rec = { id: old?.id || uid('rep'), date:r.date, adminId: old?.adminId || u.id, mobifitTasksDone, values, comment:String(r.comment||'').slice(0,500),
         photo:r.photo, photoName:`Чек_${r.date}.jpg`, tasksDone: dayTasks.filter(t => t.status==='done').length, tasksTotal: dayTasks.length,
         createdBy: old?.createdBy || u.id, updatedBy:u.id, updatedAt:nowIso(), editedByOwner: !onShift && isOwner(u) ? u.id : (old?.editedByOwner||'') };
       rec.total = fields.filter(f => f.inTotal).reduce((a,f) => a + (Number(values[f.k])||0), 0);
@@ -1299,7 +1359,8 @@ function createServer(opts){
     /* Перенос задачи: доступен всем, кто видит задачу; перенос всегда фиксируется */
     moveTask({ id, due, dueTime, reason }, u){
       const t = db.tasks.find(x => x.id===id); if (!t || !Rules.canSeeTask(u,t)) err('Задача не найдена.','NOT_FOUND');
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(due||'')) err('Выберите новую дату.','VALIDATION');
+      if(t.eventRoot||t.eventArchived)err('Дата события меняется во вкладке «События».','VALIDATION');
+      if (!validDate(due)) err('Выберите новую дату.','VALIDATION');
       const time = /^\d{2}:\d{2}$/.test(dueTime||'') ? dueTime : t.dueTime;
       if (due===t.due && time===t.dueTime) err('Дата и время не изменились.','VALIDATION');
       const mv = { at:nowIso(), by:u.id, from:t.due, fromTime:t.dueTime, to:due, toTime:time, reason:String(reason||'').trim().slice(0,200) };
@@ -1310,6 +1371,7 @@ function createServer(opts){
     /* Пункты задачи (подзадачи): отметить пункт или выставить прогресс ползунком */
     setChecklist({ id, itemId, p }, u){
       const t = db.tasks.find(x => x.id===id); if (!t || !Rules.canSeeTask(u,t)) err('Задача не найдена.','NOT_FOUND');
+      if(t.eventArchived)err('Сначала восстановите событие.','VALIDATION');
       if (!(t.checklist||[]).length) err('У задачи нет пунктов.','VALIDATION');
       const items = t.checklist.map(x => ({ ...x }));
       // каждый пункт выполняется независимо: свой ползунок 0–100% или галочка
@@ -1599,6 +1661,7 @@ function createServer(opts){
       db.payroll[month][adminId] = { ...cur, ...patch, kpi:{ ...cur.kpi, ...(patch.kpi||{}) } };
       save(); return db.payroll[month][adminId];
     },
+    saveKpiPlanBonus({month,amount},u){payrollOnly(u);const n=amountValue(amount);if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month||'')||n===null)err('Проверьте месяц и сумму бонуса.','VALIDATION');db.kpiPlanBonuses=db.kpiPlanBonuses||{};db.kpiPlanBonuses[month]=n;save();return db.kpiPlanBonuses;},
     savePlan({ month, amount }, u){ payrollOnly(u);const n=amountValue(amount);if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month||'')||n===null) err('Проверьте месяц и сумму плана.','VALIDATION'); db.plans[month] = n; save(); return db.plans; },
     savePenalty({ p }, u){
       payrollOnly(u);
@@ -1687,6 +1750,7 @@ function createServer(opts){
     addTaskAttachment({taskId,file,requestId},u){
       const task=db.tasks.find(t=>t.id===taskId);
       if(!task||!Rules.canSeeTask(u,task)) err('Задача недоступна.', 'NOT_FOUND');
+      if(task.eventArchived)err('Сначала восстановите событие.','VALIDATION');
       if(!Rules.canEditTask(u,task)&&!isParticipant(u,task)) err('Нет прав добавлять файлы.');
       db.taskFiles=db.taskFiles||{};task.attachments=task.attachments||[];
       const previous=task.attachments.find(a=>a.requestId===requestId&&a.by===u.id);
@@ -1706,6 +1770,7 @@ function createServer(opts){
     deleteTaskAttachment({taskId,id},u){
       const task=db.tasks.find(t=>t.id===taskId),file=(db.taskFiles||{})[id];
       if(!task||!Rules.canSeeTask(u,task)||!file||file.taskId!==taskId) err('Файл недоступен.', 'NOT_FOUND');
+      if(task.eventArchived)err('Сначала восстановите событие.','VALIDATION');
       if(!Rules.canDeleteTask(u,task)&&file.by!==u.id) err('Удалять файл может автор или руководитель.');
       task.attachments=(task.attachments||[]).filter(x=>x.id!==id);delete db.taskFiles[id];save();
       if(opts.removeAttachment) {try{opts.removeAttachment(file);}catch(e){/* Файл уже недоступен из API; очистку Диска можно повторить отдельно. */}}
@@ -1871,7 +1936,7 @@ const hasLinks = t => !!t.id && S.data.tasks.some(c => c.parentId===t.id);
 const mineRank = t => t.assignee===S.user.id ? 0 : t.helper===S.user.id ? 1 : (!t.assignee && isAdminRole(S.user) && t.level==='team') ? 2 : 3;
 
 function visibleTasks(){
-  let list = S.data.tasks;
+  let list = S.data.tasks.filter(t=>!t.eventArchived);
   if (S.level!=='all') list = list.filter(t => t.level===S.level);
   if (S.block!=='all') list = list.filter(t => (t.block||'—')===S.block);
   if (S.person==='me') list = list.filter(t => t.assignee===S.user.id || t.helper===S.user.id || (!t.assignee && isAdminRole(S.user) && t.level==='team'));
@@ -1891,13 +1956,14 @@ function statsPeople(){
 function dayBuckets(date){
   const list = visibleTasks(), T = todayStr();
   const sortT = (a,b) => mineRank(a)-mineRank(b) || (a.dueTime||'').localeCompare(b.dueTime||'') || PRIO_W[b.priority]-PRIO_W[a.priority];
-  /* Выполненное остаётся в истории и статистике, но не в рабочем списке. */
+  /* Открытые задачи идут первыми; выполненные собраны отдельным списком внизу. */
   const recurring = list.filter(t => t.recurringId && t.due===date && isOpen(t)).sort(sortT);
   const dueToday = list.filter(t => !t.recurringId && t.due===date && isOpen(t)).sort(sortT);
   // Перенос: всё незакрытое с прошлых дней показываем на сегодняшнем чек-листе
   const carried = date===T ? list.filter(t => isOpen(t) && t.due < T).sort((a,b) => mineRank(a)-mineRank(b) || dueDate(a)-dueDate(b)) : [];
   const ongoing = list.filter(t => !t.recurringId && isOpen(t) && t.start<=date && t.due>date).sort((a,b) => mineRank(a)-mineRank(b) || a.due.localeCompare(b.due) || PRIO_W[b.priority]-PRIO_W[a.priority]);
-  return { recurring, dueToday, carried, ongoing };
+  const completed=list.filter(t=>t.status==='done'&&(t.due===date||t.doneAt?.slice(0,10)===date)).sort(sortT);
+  return { recurring, dueToday, carried, ongoing,completed };
 }
 function dayMetrics(date){
   const list = statsTasks().filter(t => t.due===date && t.status!=='cancel');
@@ -1941,12 +2007,12 @@ const activeStaff = () => (S.data?.users||[]).filter(u => u.active && u.status==
 function getTabsList(){
   const over = allOverdue().length; const pend = Rules.canManageTeam(S.user) ? pendingUsers().length : 0;
   return [
-    ['day','Чек-лист дня', over], ...(isPureSmm(S.user) ? [] : [['sched','График'], ['rep','Отчёт смены']]), ['cal','Календарь'], ...(isPureSmm(S.user) ? [] : [['stats','Статистика']]), ['pay','Выплаты'], ...(isPureSmm(S.user) ? [] : [['rev','Отзывы']]), ['guide','Гайд'], ['contacts','Контакты'],
+    ['day','Чек-лист дня', over],['events','События'], ...(isPureSmm(S.user) ? [] : [['sched','График']]),['rep','Отчёт смены'], ['cal','Календарь'], ...(isPureSmm(S.user) ? [] : [['stats','Статистика']]), ['pay','Выплаты'], ...(isPureSmm(S.user) ? [] : [['rev','Отзывы']]), ['guide','Гайд'], ['contacts','Контакты'],
     ...(Rules.canUseInventory(S.user) ? [['inventory','Расходники и товары']] : []),
     ...(Rules.canSeePayroll(S.user) ? [['sal','Продажи и зарплата'],['penalties','Неустойки']] : []),
     ...(Rules.canSeeFinance(S.user) ? [['fin','Финансы']] : []),
     ...(Rules.canManageTeam(S.user) ? [['team','Команда', pend]] : []),
-    ...(canManageBirthdays(S.user) ? [['birthdays','Дни рождения']] : [])
+    ...(canManageBirthdays(S.user) ? [['birthdays','Дни рождения'],['trainers','Тренеры'],['staffcolors','Цвета сотрудников']] : [])
   ];
 }
 
@@ -1956,11 +2022,11 @@ function getTabsList(){
    Можно менять: названия групп и состав (k — ключи из getTabsList). Вкладка, скрытая ролью,
    просто не попадает в группу; пустая группа не показывается. */
 const NAV_GROUPS = [
-  { k:'work',  label:'Работа',     tabs:['day','sched','rep','cal'] },
+  { k:'work',  label:'Работа',     tabs:['day','events','sched','rep','cal'] },
   { k:'pulse', label:'Показатели', tabs:['stats','rev'] },
   { k:'money', label:'Деньги',     tabs:['pay','sal','penalties','fin'] },
   { k:'know',  label:'База',       tabs:['guide','contacts','inventory'] },   /* знания студии + важные контакты */
-  { k:'team',  label:'Команда',    tabs:['team','birthdays'] }
+  { k:'team',  label:'Команда',    tabs:['team','trainers','birthdays','staffcolors'] }
 ];
 /* Собираем группы из видимых вкладок (используется и мобильной шторкой «Ещё») */
 function getNavGroups(){
@@ -2030,7 +2096,7 @@ function updateBannersState(){
 /* Денежные поля сохраняются явно. Расчёты показывают локальный черновик;
    исходные данные и сервер меняются только после сохранения. */
 const fieldDrafts=new Map();
-const draftSelector='[data-pr],[data-rate],[data-paymode],[data-prate],[data-pay],[data-fot],[data-fin],[data-rate-mode],[data-rate-amt],#sal-plan';
+const draftSelector='[data-pr],[data-rate],[data-paymode],[data-prate],[data-pay],[data-fot],[data-fin],[data-rate-mode],[data-rate-amt],[data-plan-bonus],#sal-plan';
 const draftBar=()=>'<div class="note"><span id="draft-status">Изменения полей сохраняются кнопкой.</span> <button type="button" class="btn primary" data-act="save-fields">Сохранить изменения</button> <button type="button" class="btn" data-act="discard-fields">Отменить изменения</button></div>';
 function draftField(r){
   const id=[r.id,...Object.entries(r.dataset).flat()].join('|');
@@ -2053,6 +2119,7 @@ function projectFieldDrafts(base,drafts=fieldDrafts.values()){
     else if(r.pay)set(['pay',d.month,r.pay,r.f],n);
     else if(r.fot){if(r.fot.startsWith('adm:'))set(['payroll',d.financeMonth,r.fot.slice(4),'manual'],n);else set(['pay',d.financeMonth,r.fot,'manual'],n);}
     else if(r.fin)set(['finance',d.financeMonth,...r.fin.split('.')],Number(n)||0);
+    else if(r.planBonus)set(['kpiPlanBonuses',d.month],Number(n)||0);
     else if(d.id==='sal-plan')set(['plans',d.month],Number(n)||0);
   }
   return data;
@@ -2106,6 +2173,7 @@ async function saveFieldDraft(d){
   else if(r.pay)S.data.pay=await Api.call('savePay',{month:d.month,key:r.pay,data:{[r.f]:v}});
   else if(r.fot){if(r.fot.startsWith('adm:'))payroll(d.financeMonth,r.fot.slice(4),await Api.call('savePayroll',{month:d.financeMonth,adminId:r.fot.slice(4),data:{manual:number}}));else S.data.pay=await Api.call('savePay',{month:d.financeMonth,key:r.fot,data:{manual:v}});}
   else if(r.fin){const [group,key]=r.fin.split('.');S.data.finance=await Api.call('saveFinance',{month:d.financeMonth,data:key?{[group]:{[key]:number||0}}:{[group]:number||0}});}
+  else if(r.planBonus)S.data.kpiPlanBonuses=await Api.call('saveKpiPlanBonus',{month:d.month,amount:number||0});
   else if(d.id==='sal-plan')S.data.plans=await Api.call('savePlan',{month:d.month,amount:number||0});
 }
 function switchTab(targetView){
@@ -2153,7 +2221,7 @@ function switchTab(targetView){
 
     updateBannersState();
 
-    const views = { day:viewDay, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, penalties:()=>`<div class="toolbar"><label>Месяц<input class="input" type="month" id="f-salmonth" value="${S.salMonth}"></label></div>`+penaltiesJournal(S.salMonth),fin:viewFin, birthdays:viewBirthdays };
+    const views = { day:viewDay,events:viewEvents, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, penalties:()=>`<div class="toolbar"><label>Месяц<input class="input" type="month" id="f-salmonth" value="${S.salMonth}"></label></div>`+penaltiesJournal(S.salMonth),fin:viewFin, birthdays:viewBirthdays,trainers:viewTrainers,staffcolors:viewStaffColors };
     if (views[S.view]) {
       mainEl.innerHTML = (S.view==='sal'||S.view==='fin'?draftBar()+'<div id="draft-preview">'+views[S.view]()+'</div>':views[S.view]());
     }
@@ -2180,7 +2248,7 @@ function buildAppHtml(){
   const over = allOverdue().length; const pend = Rules.canManageTeam(S.user) ? pendingUsers().length : 0;
   const tabs = getTabsList();
   if (!tabs.some(t => t[0]===S.view)) S.view = 'day';
-  const views = { day:viewDay, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, penalties:()=>`<div class="toolbar"><label>Месяц<input class="input" type="month" id="f-salmonth" value="${S.salMonth}"></label></div>`+penaltiesJournal(S.salMonth),fin:viewFin, birthdays:viewBirthdays };
+  const views = { day:viewDay,events:viewEvents, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, penalties:()=>`<div class="toolbar"><label>Месяц<input class="input" type="month" id="f-salmonth" value="${S.salMonth}"></label></div>`+penaltiesJournal(S.salMonth),fin:viewFin, birthdays:viewBirthdays,trainers:viewTrainers,staffcolors:viewStaffColors };
   const unread = unreadCount();
   return `
     <header class="top">
@@ -2320,7 +2388,10 @@ function filtersHtml(forStats){
     ${!forStats ? sel('f-block','Блок', `<option value="all">Все блоки</option><option value="Регулярно"${S.block==='Регулярно'?' selected':''}>Регулярно</option>${blocks.map(b => `<option value="${esc(b)}"${S.block===b?' selected':''}>${esc(b)}</option>`).join('')}`) : ''}`;
 }
 
+function tasksInRange(from,to){return visibleTasks().filter(t=>t.status!=='cancel'&&((t.due>=from&&t.due<=to)||(t.start&&t.start<=to&&t.due>=from)||(t.status==='done'&&t.doneAt?.slice(0,10)>=from&&t.doneAt?.slice(0,10)<=to))).sort((a,b)=>Number(a.status==='done')-Number(b.status==='done')||a.due.localeCompare(b.due)||mineRank(a)-mineRank(b));}
+function periodPicker(){return `<div class="toolbar period-picker"><label>Начало периода<input class="input" type="date" id="period-from" value="${S.periodFrom||S.date}"></label><label>Конец периода<input class="input" type="date" id="period-to" value="${S.periodTo||S.date}"></label><button class="btn" data-act="period-apply">Показать период</button><button class="btn" data-act="period-week">Неделя</button>${S.periodFrom?'<button class="btn ghost" data-act="period-clear">Один день</button>':''}</div>`;}
 function viewDay(){
+  if(S.periodFrom&&S.periodTo){const list=tasksInRange(S.periodFrom,S.periodTo);return `<h2>Задачи за период</h2>${periodPicker()}<div class="toolbar">${filtersHtml()}</div><p>${fmtDay(S.periodFrom)} — ${fmtDay(S.periodTo)} · задач ${list.length}</p><div class="list">${list.map(taskCard).join('')||'<p class="empty">Задач в этом периоде нет.</p>'}</div>`;}
   const T = todayStr();
   const d = parseYmd(S.date);
   const isToday = S.date===T;
@@ -2338,7 +2409,7 @@ function viewDay(){
       <button class="btn" data-act="export" data-kind="day">Выгрузить отчёт</button>
       ${canTpl ? '<button class="btn" data-act="tpls">Регулярные дела</button>' : ''}
       <button class="btn primary" data-act="new-task">+ Задача</button>
-    </div>`;
+    </div>${periodPicker()}`;
   if (S.overdueOnly){
     const list = allOverdue();
     return head + `<div class="layout"><div class="section">
@@ -2354,7 +2425,8 @@ function viewDay(){
       ${hint && !collapsed ? `<p class="small muted">${hint}</p>` : ''}
       ${collapsed ? '' : `<div class="list">${list.map(taskCard).join('')}</div>`}</div>`;
   };
-  const any = b.recurring.length + b.dueToday.length + b.carried.length + b.ongoing.length;
+  const anyOpen = b.recurring.length + b.dueToday.length + b.carried.length + b.ongoing.length;
+  const any = anyOpen + b.completed.length;
   // Сначала — задачи текущего пользователя (ответственный или помощник; для админа — ещё «Админ смены»), потом все остальные
   const isMine = t => mineRank(t) < 3;
   const mine = [...b.carried, ...b.recurring, ...b.dueToday, ...b.ongoing].filter(isMine).sort((a,c) => mineRank(a)-mineRank(c) || dueDate(a)-dueDate(c) || PRIO_W[c.priority]-PRIO_W[a.priority]);
@@ -2363,12 +2435,13 @@ function viewDay(){
   return head + `<div class="layout"><div class="section" style="gap:16px">
     <div class="daytitle"><h2>${isToday?'Сегодня, ':''}${fmtDay(S.date)}</h2><span class="muted">${DOW_FULL[d.getDay()]}</span></div>
     ${mine.length ? `<div class="section mine-sec"><div class="sec-h"><span class="eyebrow">${mineTitle}</span><span class="muted small num">${mine.length}</span><span class="line"></span>${canTpl && mine.some(t=>t.recurringId) ? '<button data-act="tpls">Регулярные</button>' : ''}</div>
-      <div class="list">${mine.map(taskCard).join('')}</div></div>` : (any ? `<div class="note">На вас задач на этот день нет.</div>` : '')}
-    ${any - mine.length > 0 ? `<div class="others-div"><span>Остальные задачи команды</span></div>` : ''}
+      <div class="list">${mine.map(taskCard).join('')}</div></div>` : (anyOpen ? `<div class="note">На вас задач на этот день нет.</div>` : '')}
+    ${anyOpen - mine.length > 0 ? `<div class="others-div"><span>Остальные задачи команды</span></div>` : ''}
     ${sec('carried','Перенесено с прошлых дней', rest('carried'), 'Не закрыты в срок. Остаются здесь, пока их не выполнят или не отменят.')}
     ${sec('recurring','Регулярные дела', rest('recurring'), '', false, canTpl ? '<button data-act="tpls">Настроить</button>' : '')}
     ${sec('due','Срок — в этот день', rest('dueToday'))}
     ${sec('ongoing','Идут по плану', rest('ongoing'), 'Задачи, у которых срок позже.', true)}
+    ${sec('completed','Выполнено за день',b.completed,'',false)}
     ${any ? '' : `<div class="empty">На ${fmtDay(S.date)} задач нет. <button class="btn ghost sm" data-act="new-task">Добавить задачу</button></div>`}
   </div>${sideSummary()}</div>`;
 }
@@ -2420,7 +2493,7 @@ function taskCard(t){
   const opts = ['todo','work','wait','done','cancel'].map(s => `<option value="${s}"${t.status===s?' selected':''}${locked && s!=='work' && s!=='done'?' disabled':''}>${STATUS[s]}</option>`).join('');
   const parent = t.parentId ? S.data.tasks.find(x => x.id===t.parentId) : null;
   const assignee = t.assignee ? `${ava(t.assignee,true)}<b>${esc(nameOf(t.assignee))}</b>${t.assignee===S.user.id?' <span class="tag me">вы</span>':''}`
-    : `<span class="ava sm" style="background:var(--st-todo-soft)">А</span><b>Админ смены</b> <button class="btn ghost sm" style="min-height:0;padding:1px 8px" data-act="take" data-id="${t.id}">Беру</button>`;
+    : `<span class="ava sm" style="background:var(--st-todo-soft)">А</span><b>Админ смены</b> ${t.eventRoot?'':`<button class="btn ghost sm" style="min-height:0;padding:1px 8px" data-act="take" data-id="${t.id}">Беру</button>`}`;
   const shared = !Rules.levelsFor(S.user).includes(t.level);
   return `<article class="task s-${ds}${mineRank(t)<3?' mine':''}" data-id="${t.id}">
     <div class="task-top">
@@ -2446,7 +2519,7 @@ function taskCard(t){
     <div class="task-bottom">
       ${isOpen(t) ? `<button class="btn sm done-btn" data-act="quick-done" data-id="${t.id}">✓ Готово</button>` : t.status==='done' ? `<button class="btn sm" data-act="reopen" data-id="${t.id}">Вернуть в работу</button>` : ''}
       <button class="btn sm" data-act="comments" data-id="${t.id}">Комментарий${nC?` · ${nC}`:''}</button>
-      ${isOpen(t) ? `<button class="btn sm" data-act="move" data-id="${t.id}">Перенести</button>` : ''}
+      ${isOpen(t)&&!t.eventRoot ? `<button class="btn sm" data-act="move" data-id="${t.id}">Перенести</button>` : ''}
       ${canEdit ? `<button class="btn sm" data-act="edit" data-id="${t.id}">Редактировать</button>` : ''}
       <span class="spacer"></span>
       <select class="status-sel" data-act="status" data-id="${t.id}" aria-label="Статус">${opts}</select>
@@ -2477,6 +2550,27 @@ function sideSummary(){
 }
 
 /* --- Календарь --- */
+function canCountEvent(e){const root=S.data.tasks.find(t=>t.id===e.rootTaskId);return !e.archived&&root&&(canManageBirthdays(S.user)||isAdminRole(S.user)||isParticipant(S.user,root));}
+function eventCard(e,details=false){
+  const manage=canManageBirthdays(S.user),tasks=S.data.tasks.filter(t=>t.eventId===e.id&&!t.eventRoot),canCount=canCountEvent(e);
+  return `<section class="card event-card"><div class="card-h"><h3>${esc(e.title)}</h3><span>${fmtDay(e.date)} · ${esc(e.time)}</span></div>${e.location?`<p>${esc(e.location)}</p>`:''}${e.note?`<p>${esc(e.note)}</p>`:''}
+    ${canCount?`<form class="event-counts" data-id="${esc(e.id)}"><label>Записалось<input class="input" name="registered" type="number" min="0" max="100000" step="1" value="${e.registered||0}" required></label><label>Поинтересовалось<input class="input" name="interested" type="number" min="0" max="100000" step="1" value="${e.interested||0}" required></label><button class="btn">Сохранить участников</button></form>`:`<p>Записалось: ${e.registered||0} · Поинтересовалось: ${e.interested||0}</p>`}
+    <div class="toolbar"><button class="btn" data-act="event-info" data-id="${esc(e.id)}">Задачи события · ${tasks.filter(t=>t.status==='done').length}/${tasks.length}</button>${manage&&!e.archived?`<button class="btn" data-act="event-edit" data-id="${esc(e.id)}">Изменить событие</button><button class="btn" data-act="event-task-add" data-id="${esc(e.id)}">+ Задача</button><button class="btn danger" data-act="event-archive" data-id="${esc(e.id)}">Удалить в архив</button>`:''}${manage&&e.archived?`<button class="btn" data-act="event-restore" data-id="${esc(e.id)}">Восстановить</button>`:''}</div>
+    ${details?`<div class="list event-task-list">${tasks.map(t=>e.archived?`<article class="card"><h4>${esc(t.title)}</h4><p>${esc(STATUS[t.eventArchiveStatus||t.status]||'')} · ${fmtDay(t.due)}${t.doneAt?' · выполнено '+fmtDay(t.doneAt.slice(0,10)):''}</p></article>`:taskCard(t)).join('')||'<p class="muted">Подготовительных задач пока нет.</p>'}</div>`:''}</section>`;
+}
+function viewEvents(){
+  const manage=canManageBirthdays(S.user),month=S.eventMonth||todayStr().slice(0,7);const rows=(S.data.events||[]).filter(e=>!!e.archived===!!S.eventArchive&&e.date.startsWith(month)).slice().sort((a,b)=>a.date.localeCompare(b.date)||a.time.localeCompare(b.time));
+  return `<div><div class="toolbar"><h2>События</h2><label>Месяц<input class="input" type="month" id="event-month" value="${month}"></label>${manage?'<button class="btn primary" data-act="event-edit">+ Событие</button><button class="btn" data-act="event-toggle-archive">'+(S.eventArchive?'Активные события':'Архив событий')+'</button>':''}</div><p>События и связанные задачи подготовки появляются в календаре и чек-листе. Количество участников сохраняется отдельной кнопкой.</p>${rows.map(e=>eventCard(e)).join('')||'<p class="empty">На этот месяц событий нет.</p>'}</div>`;
+}
+function eventModal(m){
+  const e=(S.data.events||[]).find(e=>e.id===m.id)||{};const options=activeStaff().map(u=>`<option value="${esc(u.id)}"${u.id===e.assignee?' selected':''}>${esc(u.fullName||u.name)}</option>`).join('');
+  return `<div class="overlay" data-act="close-bg"><form class="modal" id="event-form" data-id="${esc(e.id||'')}" data-request-id="${esc(m.requestId||(m.requestId=uid('event-request')))}" style="max-width:700px"><div class="modal-h"><h3>${e.id?'Изменить событие':'Новое событие'}</h3>${closeX}</div>
+    <label class="field">Название<input class="input" id="ev-title" maxlength="200" value="${esc(e.title||'')}" required></label><div class="grid2"><label class="field">Дата<input class="input" type="date" id="ev-date" value="${e.date||S.date||todayStr()}" required></label><label class="field">Время<input class="input" type="time" id="ev-time" value="${e.time||'18:00'}" required></label></div>
+    <label class="field">Ответственный<select class="input" id="ev-person"><option value="">Администраторы смены</option>${options}</select></label><label class="field">Место<input class="input" id="ev-location" maxlength="300" value="${esc(e.location||'')}"></label><label class="field">Описание<textarea class="input" id="ev-note" maxlength="1000">${esc(e.note||'')}</textarea></label>
+    ${e.id?'<p class="small muted">Число участников меняется отдельной кнопкой в карточке события.</p>':`<div class="grid2"><label class="field">Сколько записалось<input class="input" id="ev-registered" type="number" min="0" max="100000" step="1" value="${e.registered||0}"></label><label class="field">Сколько поинтересовалось<input class="input" id="ev-interested" type="number" min="0" max="100000" step="1" value="${e.interested||0}"></label></div>`} 
+    <label class="field">${e.id?'Добавить новые задачи':'Подготовительные задачи'} — по одной в строке<textarea class="input" id="ev-tasks" rows="4" placeholder="Подготовить реквизит">${e.id?'':'Подготовить реквизит\nНапомнить клиентам об акции\nВыдать призы'}</textarea></label><p class="small muted">Каждая строка станет отдельной задачей на дату события. Затем в карточках задач можно изменить дату, исполнителя и добавить пункты подготовки.</p>
+    ${e.id?'<label><input id="ev-move" type="checkbox" checked> При изменении даты перенести незавершённые задачи на столько же дней</label>':''}<div class="modal-f"><button type="button" class="btn" data-act="close">Отмена</button><button class="btn primary">Сохранить событие</button></div></form></div>`;
+}
 function viewCal(){
   const [y,m] = S.calMonth.split('-').map(Number);
   const first = new Date(y, m-1, 1); const startOffset = (first.getDay()+6)%7;
@@ -2486,15 +2580,16 @@ function viewCal(){
   for (let i=0;i<42;i++){
     const dd = new Date(gridStart); dd.setDate(gridStart.getDate()+i); const s = ymd(dd);
     const ts = list.filter(t => t.due===s && t.status!=='cancel');
+    const dayEvents=(S.data.events||[]).filter(e=>!e.archived&&e.date===s);
     const dots = ts.slice(0,12).map(t => { const st = dispStatus(t); return `<i style="background:var(--st-${st==='over'?'over':st==='done'?'done':st==='wait'?'wait':st==='work'?'work':'todo'})"></i>`; }).join('');
     cells.push(`<button class="day${dd.getMonth()!==m-1?' out':''}${s===T?' today':''}${s===S.date?' sel':''}" data-act="cal-pick" data-d="${s}" aria-label="${fmtDay(s)}: задач ${ts.length}">
-      <span class="d">${dd.getDate()}</span><span class="dots">${dots}</span>${ts.length?`<span class="c">${ts.filter(t=>t.status==='done').length}/${ts.length} готово</span>`:''}</button>`);
+      <span class="d">${dd.getDate()}</span><span class="dots">${dots}</span>${dayEvents.map(e=>`<span class="cal-event">🎉 ${esc(e.title)}</span>`).join('')}${ts.length?`<span class="c">${ts.filter(t=>t.status==='done').length}/${ts.length} готово</span>`:''}</button>`);
     if (i>=34 && dd.getMonth()!==m-1 && (i+1)%7===0) break;
   }
   return `<div class="card">
     <div class="card-h"><div class="toolbar"><button class="iconbtn" data-act="cal-shift" data-n="-1" aria-label="Предыдущий месяц">‹</button><h2>${MONTHS[m-1]} ${y}</h2><button class="iconbtn" data-act="cal-shift" data-n="1" aria-label="Следующий месяц">›</button></div>
       <div class="toolbar">${filtersHtml()}</div></div>
-    <div class="cal">${['пн','вт','ср','чт','пт','сб','вс'].map(x=>`<div class="dow">${x}</div>`).join('')}${cells.join('')}</div>
+    ${periodPicker()}<div class="cal">${['пн','вт','ср','чт','пт','сб','вс'].map(x=>`<div class="dow">${x}</div>`).join('')}${cells.join('')}</div>
     <div class="legend" style="margin-top:14px"><span><i style="background:var(--st-done)"></i>готово</span><span><i style="background:var(--st-work)"></i>в работе</span><span><i style="background:var(--st-over)"></i>просрочено</span><span><i style="background:var(--st-wait)"></i>ждёт решения</span><span><i style="background:var(--st-todo)"></i>не начато</span><span>Нажмите на день, чтобы открыть чек-лист.</span></div>
   </div>`;
 }
@@ -2808,16 +2903,7 @@ function viewTeam(){
       ${rejected.length ? `<p class="small muted" style="margin-top:8px">Отклонённые заявки: ${rejected.map(u => esc(u.fullName)).join(', ')}. <button class="btn ghost sm" data-act="approve" data-id="${rejected[0].id}">Восстановить первую</button></p>` : ''}
       <div class="note" style="margin-top:12px"><b>Кто что видит.</b> Владелец — всё. Совмещение (например, управляющий + администратор) добавляет права обеих должностей: человек попадает в график, отчёты и зарплату админов. Управляющий — задачи управления и команды, «Продажи и зарплата», удаляет и редактирует задачи, правит гайд и регулярные дела. Администратор — задачи команды и те, где он участник, отмечает выдачу конвертов, вносит отзывы. Любой видит задачу, если он в ней ответственный или помощник.</div>
     </div>
-    <div class="card"><div class="card-h"><h3>Тренеры <span class="muted small num">${(S.data.trainers||[]).filter(t=>t.active).length}</span></h3><button class="btn sm primary" data-act="trainer-edit" data-id="">+ Тренер</button></div>
-      <div class="tr-grid">${(S.data.trainers||[]).map(t => `<div class="tr-item${t.active?'':' off'}">${ava(t.id,true)}<div style="min-width:0;flex:1"><b>${esc(t.fullName)}</b><div class="small muted">${esc(t.phone||'телефон не указан')}${t.note?' · '+esc(t.note):''}</div></div>
-        <button class="btn ghost sm" data-act="trainer-edit" data-id="${t.id}">Изменить</button></div>`).join('')}</div>
-      <p class="small muted" style="margin-top:8px">Тренеры не входят в панель. Список нужен для выплат и для оплаты тренерам в разделе «Финансы».</p></div>
-    <form class="card" id="maps-form"><div class="card-h"><h3>Карточки на картах</h3></div>
-      <div class="grid3"><div class="field"><label for="mf-y">ID организации в Яндекс Картах</label><input class="input" id="mf-y" value="${esc(st.yandexOrgId)}"></div>
-      <div class="field"><label for="mf-g">ID филиала в 2ГИС</label><input class="input" id="mf-g" value="${esc(st.twogisFirmId)}"></div>
-      <div class="field"><label for="mf-c">Город в 2ГИС</label><input class="input" id="mf-c" value="${esc(st.twogisCity||'moscow')}"></div></div>
-      <div class="modal-f" style="margin-top:12px"><button class="btn primary" type="submit">Сохранить</button></div></form>
-  </div>`;
+    <div class="card"><button class="btn" data-act="view" data-v="trainers">Открыть список тренеров</button></div></div>`;
 }
 
 /* --- Важные контакты (раздел «База»): тренера · коллаборации · поставщики и услуги --- */
@@ -2947,6 +3033,8 @@ function renderModal(){
   if (m.type==='tpls') return tplsModal();
   if (m.type==='ntf') return notifModal();
   if (m.type==='notifyset') return notifySetModal();
+  if(m.type==='event')return eventModal(m);
+  if(m.type==='eventinfo'){const e=(S.data.events||[]).find(e=>e.id===m.id);return `<div class="overlay" data-act="close-bg"><div class="modal" style="max-width:780px"><div class="modal-h"><h3>Событие</h3>${closeX}</div>${e?eventCard(e,true):'<p>Событие не найдено.</p>'}</div></div>`;}
   if (m.type==='shifts') return shiftsModal(m);
   if (m.type==='move') return moveModal(m);
   if (m.type==='adduser') return addUserModal(m);
@@ -3025,7 +3113,7 @@ async function readTaskFile(file){
 }
 function taskModal(m){
   const t = m.task; const isNew = !t.id;
-  const canEdit = isNew || Rules.canEditTask(S.user, t);
+  const canEdit = isNew || !t.eventRoot&&Rules.canEditTask(S.user, t);
   const canDel = !isNew && Rules.canDeleteTask(S.user, t);
   const locked = !isNew && Rules.isLockedFor(S.user, t);
   const levels = Rules.createLevels(S.user).concat(t.level && !Rules.createLevels(S.user).includes(t.level) ? [t.level] : []);
@@ -3175,16 +3263,25 @@ function tplModal(tp){
 }
 /* Отдельные права на дни рождения позволяют управляющему вести даты,
    не открывая ему изменение ролей, паролей и доступа сотрудников. */
-function viewBirthdays(){
-  if(!canManageBirthdays(S.user)) return '<p>Доступ только владельцам и управляющему.</p>';
-  if(!(S.data.capabilities||[]).includes('birthdays-v1')) return '<div class="card">Для дней рождения требуется сервер v8. Обновите существующее развертывание Code.gs.</div>';
-  const st=S.data.notify||{},enabled=st.types?.birthday!==false;
-  const people=birthdayStaff(S.data).filter(u=>u.active&&u.status==='active').sort((a,b)=>(a.fullName||a.name).localeCompare(b.fullName||b.name,'ru'));
-  return `<div class="section"><div class="toolbar"><h2>Дни рождения сотрудников</h2></div>
-    <div class="card"><p class="small muted">Даты видят и редактируют владельцы и управляющий. Напоминания появляются в колокольчике и приходят в подключённые Telegram/пуш с учётом тихих часов. Возраст в уведомлениях не указывается.</p>
-    <form id="birthday-settings" class="birthday-settings"><label class="sw"><input type="checkbox" id="birthday-enabled"${enabled?' checked':''}><span>Напоминать мне</span></label><label for="birthday-days">За сколько дней (через запятую)</label><input class="input" id="birthday-days" type="text" value="${birthdayOffsets(st).join(', ')}" required><button class="btn primary" type="submit">Сохранить напоминания</button></form><p class="small muted">Например: 7, 1. Каждый срок от 0 до 60 дней. В сам день придёт отдельное напоминание. Для 29 февраля в невисокосный год используется 28 февраля.</p></div>
-    <div class="card birthday-list">${people.map(u=>`<form class="birthday-row" data-birthday="${esc(u.recordId)}" data-person-kind="${u.personKind}"><label for="bd-${esc(u.id)}"><b>${esc(u.fullName||u.name)}</b><span class="small muted">${esc(rolesOf(u).map(r=>ROLES[r]).join(' · '))}</span></label><input class="input" id="bd-${esc(u.id)}" name="birthDate" type="date" min="1900-01-01" max="${todayStr()}" value="${esc(u.birthDate||'')}" aria-label="Дата рождения ${esc(u.fullName||u.name)}"><button class="btn sm" type="submit">Сохранить</button></form>`).join('')||'<p>Сотрудников пока нет.</p>'}</div></div>`;
+function birthdayRow(u){
+  const md=birthdayMD(u.birthDate),has=!!u.birthDate,year=u.birthDate?.length===10?u.birthDate.slice(0,4):'';
+  return `<form class="birthday-row" data-birthday="${esc(u.recordId)}" data-person-kind="${u.personKind}"><b>${esc(u.fullName||u.name)}</b><div class="birthday-date"><label>День<input class="input" name="day" type="number" min="1" max="31" value="${has?Number(md.slice(3)):''}" required></label><label>Месяц<select class="input" name="month">${MONTHS.map((m,i)=>`<option value="${i+1}"${has&&Number(md.slice(0,2))===i+1?' selected':''}>${m}</option>`).join('')}</select></label><label>Год (необязательно)<input class="input" name="year" type="number" min="1900" max="${todayStr().slice(0,4)}" value="${year}" placeholder="Без года"></label></div><div class="toolbar"><button class="btn sm" type="submit">Сохранить</button>${has?`<button class="btn sm ghost" type="button" data-act="birthday-clear" data-id="${esc(u.recordId)}" data-kind="${u.personKind}">Удалить дату</button>`:''}</div></form>`;
 }
+function viewBirthdays(){
+  if(!canManageBirthdays(S.user))return '<p>Доступ только владельцу и управляющему.</p>';
+  const st=S.data.notify||{},people=birthdayStaff(S.data).filter(u=>u.active&&u.status==='active').sort((a,b)=>(a.birthDate?birthdayMD(a.birthDate):'99-99').localeCompare(b.birthDate?birthdayMD(b.birthDate):'99-99')||(a.fullName||a.name).localeCompare(b.fullName||b.name,'ru'));
+  return `<div><h2>Дни рождения сотрудников</h2><div class="card"><form id="birthday-settings" class="birthday-settings"><label><input id="birthday-enabled" type="checkbox"${st.types?.birthday!==false?' checked':''}> Напоминать мне</label><label for="birthday-days">За сколько дней (через запятую)</label><input class="input" id="birthday-days" value="${birthdayOffsets(st).join(', ')}"><button class="btn primary">Сохранить напоминания</button></form><p class="small muted">Например: 7, 1. Дата рождения сохраняется и без года. 29 февраля в невисокосный год — 28 февраля.</p></div>${MONTHS.map((m,i)=>{const rows=people.filter(u=>u.birthDate&&Number(birthdayMD(u.birthDate).slice(0,2))===i+1);return rows.length?`<section class="card birthday-list"><h3>${m}</h3>${rows.map(birthdayRow).join('')}</section>`:'';}).join('')}<details class="card"><summary>Без даты рождения · ${people.filter(u=>!u.birthDate).length}</summary>${people.filter(u=>!u.birthDate).map(birthdayRow).join('')}</details></div>`;
+}
+function viewTrainers(){
+  if(!canManageBirthdays(S.user))return '<p>Нет доступа.</p>';
+  const rows=(S.data.trainers||[]).slice().sort((a,b)=>Number(b.active!==false)-Number(a.active!==false)||a.fullName.localeCompare(b.fullName,'ru'));
+  return `<div><div class="toolbar"><h2>Тренеры</h2><button class="btn primary" data-act="trainer-edit">+ Тренер</button></div><p>Отключённые тренеры скрыты из дней рождения. История начислений и выплат сохраняется.</p>${[true,false].map(active=>`<section class="card"><h3>${active?'Работают':'Отключены'}</h3>${rows.filter(t=>(t.active!==false)===active).map(t=>`<div class="trainer-row"><b>${esc(t.fullName)}</b><span>${esc(t.phone||'')}</span><button class="btn sm" data-act="trainer-edit" data-id="${esc(t.id)}">Изменить</button></div>`).join('')||'<p class="muted">Нет записей.</p>'}</section>`).join('')}</div>`;
+}
+function viewStaffColors(){
+  if(!canManageBirthdays(S.user))return '<p>Нет доступа.</p>';
+  return `<div class="card"><h2>Цвета сотрудников в графике</h2>${shiftStaff().map(u=>`<form class="staff-color-form toolbar" data-id="${esc(u.id)}"><b>${esc(u.fullName||u.name)}</b><input type="color" name="color" aria-label="Цвет ${esc(u.name)}" value="${/^#[0-9a-f]{6}$/i.test(u.color||'')?u.color:'#c9bfe8'}"><button class="btn sm">Сохранить цвет</button></form>`).join('')}</div>`;
+}
+
 function userModal(m){
   const u = userById(m.id) || {};
   return `<div class="overlay" data-act="close-bg"><form class="modal" id="user-form" data-id="${esc(m.id)}" style="max-width:520px"><div class="modal-h"><h3>Сотрудник</h3>${closeX}</div>
@@ -3192,7 +3289,7 @@ function userModal(m){
     <div class="field"><span class="small muted" style="font-weight:600">Аватар</span>${avatarPicker(u.avatar, 'set-avatar', u.id)}</div>
     <div class="grid2"><div class="field"><label for="uf-ph">Телефон</label><input class="input" id="uf-ph" type="tel" value="${esc(u.phone||'')}"></div>
     <div class="field"><label for="uf-em">Почта</label><input class="input" id="uf-em" type="email" value="${esc(u.email||'')}"></div></div>
-    <div class="field"><label for="uf-birth">Дата рождения</label><input class="input" id="uf-birth" type="date" min="1900-01-01" max="${todayStr()}" value="${esc(u.birthDate||'')}"></div>
+    <div class="field"><label for="uf-birth">Дата рождения</label><input class="input" id="uf-birth" type="text" placeholder="ММ-ДД или ГГГГ-ММ-ДД" min="1900-01-01" max="${todayStr()}" value="${esc(u.birthDate||'')}"></div>
     <div class="modal-f"><button type="button" class="btn" data-act="close">Отмена</button><button class="btn primary" type="submit">Сохранить</button></div></form></div>`;
 }
 function trainerModal(m){
@@ -3248,8 +3345,9 @@ function calcPayrollRaw(month, adminId){
   const plan = Number((S.data.plans||{})[month])||0;
   const best = Math.max(0, ...adminsList().map(a => salesOf(month, a.id).reduce((x,s) => x+s.price, 0)));
   const planOk = plan>0 && salesTotal>=plan && salesTotal===best;
+  const planBonus=Number(S.data.kpiPlanBonuses?.[month]??KPI_PLAN_BONUS);
   const eligible = nShifts >= KPI_MIN_SHIFTS;
-  const kpiRaw = kpi.reduce((a,k) => a+k.bonus, 0) + (planOk ? KPI_PLAN_BONUS : 0);
+  const kpiRaw = kpi.reduce((a,k) => a+k.bonus, 0) + (planOk ? planBonus : 0);
   const kpiSum = eligible ? Math.min(kpiRaw, KPI_MAX) : 0;
   const bonus = Number(pr.bonus)||0;
   const gross = fixed + percent + kpiSum + bonus;
@@ -3266,7 +3364,7 @@ function calcPayrollRaw(month, adminId){
       advance: advOverride ?? Math.round(fixed*0.3), advanceAuto: Math.round(fixed*0.3), systematic: counted>=3, shiftMode:true, mode:'shift' }; }
   if (staffRate && staffRate.mode==='fixed'){ const amt = Number(staffRate.amount)||0;
     return { pr, list, rates, adjust, worked, shifts, nShifts, fixed:amt, sales, percent:0, salesTotal, auto, kpi, plan, best, planOk:false, eligible:false, kpiRaw:0, kpiSum:0, bonus, gross:amt+bonus, pens, penRaw, penCap:Math.floor((amt+bonus)*0.5), penApplied:Math.min(penRaw,Math.floor((amt+bonus)*0.5)), net:amt+bonus-Math.min(penRaw,Math.floor((amt+bonus)*0.5)), advance: advOverride ?? Math.round(amt*0.3), advanceAuto:Math.round(amt*0.3), systematic:false, fixedMode:true, mode:'fixed' }; }
-  return { pr, list, rates, adjust, worked, shifts, nShifts, fixed, sales, percent, salesTotal, auto, kpi, plan, best, planOk, eligible, kpiRaw, kpiSum, bonus, gross, pens, penRaw, penCap, penApplied, net,
+  return { pr, list, rates, adjust, worked, shifts, nShifts, fixed, sales, percent, salesTotal, auto, kpi, plan, best, planOk, planBonus, eligible, kpiRaw, kpiSum, bonus, gross, pens, penRaw, penCap, penApplied, net,
     advance: advOverride ?? Math.round(fixed*0.3), advanceAuto: Math.round(fixed*0.3), systematic: counted>=3, mode:'contract' };
 }
 
@@ -3308,16 +3406,13 @@ function payAccrual(M, key){
 /* Кто показывается в начислениях категории. Совмещение: сотрудник с ролью «тренер» попадает и в «Тренеры» —
    по id связанной записи тренера, чтобы ставки и выплаты не терялись. */
 const trainerLinkOf = u => (S.data.trainers||[]).find(t => t.userId===u?.id && t.active) || null;
-function payPeople(kind){
-  if (kind==='tr'){
-    const staffTrainers = activeStaff().filter(u => hasRole(u,'trainer')).map(u => {
-      const link = trainerLinkOf(u);
-      return { id: link ? link.id : u.id, name:u.fullName||u.name,
-        sub: rolesOf(u).length>1 ? 'совмещает: '+rolesOf(u).map(r => ROLES[r].toLowerCase()).join(' + ')+' — занятия считаются здесь' : 'сотрудник · тренер' };
-    });
-    const linkedIds = new Set(staffTrainers.map(p => p.id));
-    const outer = (S.data.trainers||[]).filter(t => t.active && !(t.userId && userById(t.userId))).map(t => ({ id:t.id, name:t.fullName, sub:t.note||'' }));
-    return [...staffTrainers, ...outer.filter(p => !linkedIds.has(p.id))];
+function payPeople(kind,M=S.salMonth){
+  if(kind==='tr'){
+    const history=id=>Object.keys(S.data.pay?.[M]?.['tr:'+id]||{}).length>0||(S.data.payouts||[]).some(p=>p.recipient===id&&payoutMonth(p)===M);
+    const rows=(S.data.trainers||[]).filter(t=>t.active!==false||history(t.id)||(t.inactiveAt&&M<t.inactiveAt.slice(0,7))).map(t=>({id:t.id,name:t.fullName||t.name,sub:t.active===false?'Отключён · история начислений':t.note||'тренер'}));
+    const linked=new Set((S.data.trainers||[]).map(t=>t.userId).filter(Boolean));
+    activeStaff().filter(u=>hasRole(u,'trainer')&&!linked.has(u.id)).forEach(u=>rows.push({id:u.id,name:u.fullName||u.name,sub:'сотрудник · тренер'}));
+    return rows;
   }
   if (kind==='mgr') return activeStaff().filter(u => isManager(u)).map(u => ({ id:u.id, name:u.fullName||u.name, sub:rolesOf(u).map(r => ROLES[r].toLowerCase()).join(' + ') }));
   return activeStaff().filter(u => hasRole(u,'smm')).map(u => ({ id:u.id, name:u.fullName||u.name, sub: rolesOf(u).length>1 ? 'совмещает: '+rolesOf(u).map(r => ROLES[r].toLowerCase()).join(' + ')+' — СММ оплачивается отдельно' : 'СММ' }));
@@ -3386,13 +3481,13 @@ function copyMonthModal(){
     <div class="modal-f"><button type="button" class="btn" data-act="close">Отмена</button><button class="btn primary" type="submit">Скопировать</button></div></form></div>`;
 }
 function payKindScreen(kind, M){
-  const K = PAY_KINDS[kind]; const people = payPeople(kind);
+  const K = PAY_KINDS[kind]; const people = payPeople(kind,M);
   if (!people.length) return `<div class="empty">${kind==='smm' ? 'В команде нет никого с ролью СММ. Добавьте роль во вкладке «Команда».' : kind==='mgr' ? 'Нет управляющего.' : 'Нет тренеров.'}</div>`;
   const rows = people.map(pp => ({ pp, a:payAccrual(M, `${kind}:${pp.id}`), paid:paidTo(M, pp.id,`${kind}:${pp.id}`) }));
   const total = rows.reduce((x,r) => x + r.a.sum, 0), paid = rows.reduce((x,r) => x + r.paid, 0);
   const unitsCol = kind!=='mgr';
   return `<div class="card"><div class="card-h"><h3>${K.title} · ${monthName(M).toLowerCase()}</h3><span class="small muted">начислено ${money(total)} · выдано ${money(paid)}</span></div>
-    ${presetBar(PRESET_KIND_OF[kind] || kind)}
+    
     <div class="tbl-wrap"><table class="tbl pay-tbl"><thead><tr><th>Сотрудник</th><th>Как платим</th><th class="r">Ставка, ₽</th>${kind==='mgr'?'<th class="r">% от выручки</th>':''}${unitsCol?`<th class="r">${K.unit}</th>`:''}<th class="r">Премия</th><th class="r">Сумма вручную</th><th class="r">Начислено</th><th class="r">Выдано</th><th></th></tr></thead><tbody>
     ${rows.map(({pp,a,paid}) => { const showUnits = unitsCol && a.rate.mode!=='fixed'; return `<tr><td><b>${esc(pp.name)}</b>${pp.sub?`<div class="small muted">${esc(pp.sub)}</div>`:''}${unassignedPayouts(M,pp.id).length?'<p class="small">Есть прежние конверты без должности. Уточните их во вкладке «Выплаты», прежде чем создавать новую выплату.</p>':''}</td>
       <td><select class="input pill" data-prate="${kind}" data-id="${pp.id}" data-f="mode" aria-label="Как платим ${esc(pp.name)}">${Object.entries(K.modes).map(([k,v]) => `<option value="${k}"${a.rate.mode===k?' selected':''}>${v}</option>`).join('')}</select></td>
@@ -3430,7 +3525,7 @@ function payrollScreen(M, admins){
     <div class="sum-line"><span>Смен за месяц: <b>${String(c.nShifts).replace('.',',')}</b>${c.mode==='contract'&&c.nShifts<KPI_MIN_SHIFTS?` · для KPI нужно не меньше ${KPI_MIN_SHIFTS}`:''}</span><span>Фиксированная часть: <b>${money(c.fixed)}</b></span></div>
     <p class="small muted">Тип считается по времени: начало раньше 08:30 — расширенное утро, конец позже 21:30 — расширенный вечер, оба — полный период. Половина смены оплачивается по коэффициенту ${String(c.rates.halfFactor).replace('.',',')}. Если доплату не положено платить (не было записи на 08:00 / 21:00), поменяйте время или тип смены в графике.</p></div>`;
   const ratesCard = canRates && c.mode==='contract' ? `<div class="card"><div class="card-h"><h3>Ставки за смену</h3><span class="small muted">для всех администраторов</span></div>
-    ${presetBar('staff')}
+    
     <div class="rates">${SHIFT_TYPES.map(t => `<label><span>${t.name}<span class="small muted"> ${t.time}</span></span><input class="input num" type="number" min="0" step="50" inputmode="numeric" data-rate="${t.k}" value="${c.rates[t.k]}"></label>`).join('')}
       <label><span>Половина смены, доля от ставки</span><input class="input num" type="number" min="0" max="1" step="0.05" data-rate="halfFactor" value="${c.rates.halfFactor}"></label></div>
     <p class="small muted">По договору: 2 000 / 2 300 / 2 350 / 2 650 ₽. Сохранённые изменения пересчитывают зарплату за все месяцы, где нет ручной корректировки.</p></div>` : '';
@@ -3447,7 +3542,7 @@ function payrollScreen(M, admins){
     ${c.kpi.map(k => `<tr><td><b>${k.name}</b>${k.auto?`<div class="small muted">из панели: ${k.autoV}</div>`:''}</td><td class="small">${k.target}</td>
       <td><div class="kpi-in"><input class="input num" type="number" min="0" step="1" inputmode="numeric" data-pr="kpi.${k.k}" value="${k.manual?k.v:''}" placeholder="${k.auto?k.autoV:'—'}" aria-label="${esc(k.name)}"><span class="small muted">${k.unit}</span></div></td>
       <td class="r">${k.bonus?`<b>${money(k.bonus)}</b>`:'—'}</td></tr>`).join('')}
-    <tr><td><b>Выполнение плана продаж</b><div class="small muted">продано ${money(c.salesTotal)} из ${c.plan?money(c.plan):'— (план не задан)'}</div></td><td class="small">лучший результат среди админов и не ниже плана — 3 000 ₽</td><td class="small">${c.planOk?'выполнен':'нет'}</td><td class="r">${c.planOk?`<b>${money(KPI_PLAN_BONUS)}</b>`:'—'}</td></tr>
+    <tr><td><b>Выполнение плана продаж</b><div class="small muted">продано ${money(c.salesTotal)} из ${c.plan?money(c.plan):'— (план не задан)'}</div></td><td class="small">лучший результат среди админов и не ниже плана <label class="field">Бонус за ${monthName(M).toLowerCase()}, ₽<input class="input num" type="number" min="0" max="1000000000" step="0.01" data-plan-bonus="1" value="${c.planBonus}" aria-label="Бонус за выполнение плана"></label></td><td class="small">${c.planOk?'выполнен':'нет'}</td><td class="r">${c.planOk?`<b>${money(c.planBonus)}</b>`:'—'}</td></tr>
     </tbody></table></div>
     <p class="small muted">Пустое поле — значение берётся из панели (отзывы, возвраты, продажи) или не учитывается. Конверсию, продления, работу со спящей базой и замечания по чистоте вносит управляющий из CRM.</p></div>`;
   const penCard = `<div class="card"><div class="card-h"><h3>4. Неустойки</h3><button class="btn sm" data-act="pen-edit" data-id="" data-admin="${cur.a.id}">+ Нарушение</button></div>
@@ -3570,7 +3665,7 @@ function calcFinance(M){
   const paid = {}; (S.data.payouts||[]).filter(p => p.issuedAt && payoutMonth(p)===M).forEach(p => { paid[p.recipient] = (paid[p.recipient]||0) + (Number(p.amount)||0); });
   const fotRows = [];
   payrollStaff(M).forEach(u => { const c = calcPayroll(M, u.id); fotRows.push({ key:'adm:'+u.id, pid:u.id, name:u.fullName||u.name, role:'Администратор', how: c.mode==='contract'?'по договору':c.mode==='shift'?'только смены':'фикс в месяц', sum:c.net, calc:c.calcNet ?? c.net, manual:c.manualSet ? c.net : null }); });
-  ['mgr','smm','tr'].forEach(kind => payPeople(kind).forEach(pp => { const a = payAccrual(M, `${kind}:${pp.id}`);
+  ['mgr','smm','tr'].forEach(kind => payPeople(kind,M).forEach(pp => { const a = payAccrual(M, `${kind}:${pp.id}`);
     fotRows.push({ key:a.key, pid:pp.id, name:pp.name, role:{ mgr:'Управляющий', smm:'СММ', tr:'Тренер' }[kind], how: PAY_KINDS[kind].modes[a.rate.mode] + (a.rate.amount ? ` · ${money(a.rate.amount)}` : ''), sum:a.sum, calc:a.calc, manual:a.manual, kind }); }));
   const byPerson = {}; fotRows.forEach(r => { byPerson[r.pid] = (byPerson[r.pid]||0) + r.sum; });
   const overpaid = Object.entries(paid).reduce((a,[id,v]) => a + Math.max(0, v - (byPerson[id]||0)), 0); // выдано сверх начисленного (или людям без начисления)
@@ -3717,11 +3812,13 @@ function viewFin(){
 }
 
 /* --- График администраторов: видят все, правят управляющий и владельцы --- */
+const studioClosed=date=>!!S.data.closedDays?.[date];
+const staffColor=u=>/^#[0-9a-f]{6}$/i.test(u?.color||'')?u.color:'#c9bfe8';
 const shiftsOn = date => (S.data.schedule||[]).filter(x => x.date===date).sort((a,b) => a.start.localeCompare(b.start));
 const KIND_SHORT = { std:'', morning:'утро+', evening:'вечер+', full:'полный' };
 function shiftChip(x, compact){
   const u = userById(x.adminId); const k = shiftKind(x);
-  return `<span class="sh-chip${x.adminId===S.user.id?' me':''}" style="--c:${esc(u?.color||'#E2DDF2')}" title="${esc(u?.name||'')} ${x.start}–${x.end}${x.half?', половина смены':''}">
+  return `<span class="sh-chip${x.adminId===S.user.id?' me':''}" style="--c:${staffColor(u)}" title="${esc(u?.name||'')} ${x.start}–${x.end}${x.half?', половина смены':''}">
     <i></i><b>${esc(compact ? (u?.name||'?').slice(0,3) : (u?.name||'?'))}</b><span class="num">${x.start.replace(':00','')}–${x.end.replace(':00','')}</span>${x.half?'<em>½</em>':''}${KIND_SHORT[k]&&!compact?`<em>${KIND_SHORT[k]}</em>`:''}</span>`;
 }
 /* Шкала дня 07:00–23:00 — для наглядных полос смен в календаре и списке дней */
@@ -3752,7 +3849,7 @@ function viewSched(){
   for (let d=1; d<=days; d++){
     const date = `${M}-${pad(d)}`; const list = shiftsOn(date); const dow = parseYmd(date).getDay(); const past = date < T;
     cells.push(`<${can?'button':'div'} class="sch-day${date===T?' today':''}${dow===0||dow===6?' we':''}${past?' past':''}${!past && !list.length && can?' free':''}"${can?` data-act="sch-day" data-d="${date}" aria-label="${fmtDay(date)}: изменить смены"`:''}>
-      <span class="d num">${d}<em>${DOW[dow]}</em></span>${list.map(x => shiftChip(x, true)).join('')}${barHtml(list)}${!list.length?`<span class="none">${past?'—':can?'поставить':'нет смены'}</span>`:''}</${can?'button':'div'}>`);
+      <span class="d num">${d}<em>${DOW[dow]}</em></span>${studioClosed(date)?'<span class="closed-label">Выходной · студия закрыта</span>':list.map(x => shiftChip(x, true)).join('')}${barHtml(list)}${!list.length&&!studioClosed(date)?`<span class="none">${past?'—':can?'поставить':'нет смены'}</span>`:''}</${can?'button':'div'}>`);
   }
   const admins = shiftStaff().filter(u => isAdminRole(u) || (S.data.schedule||[]).some(x => x.adminId===u.id && x.date.slice(0,7)===M));
   const sums = admins.map(a => { const l = (S.data.schedule||[]).filter(x => x.adminId===a.id && x.date.slice(0,7)===M).map(x => ({ ...x, ...shiftPay(x, payrollShiftRates(a.id)) }));
@@ -3767,11 +3864,11 @@ function viewSched(){
   const covPct = lastDay ? Math.round(covered/lastDay*100) : 0;
   const agenda = []; for (let d=1; d<=days; d++){ const date = `${M}-${pad(d)}`; if (date < T && M===T.slice(0,7)) continue; const list = shiftsOn(date);
     agenda.push(`<div class="ag-row${date===T?' today':''}" ${can?`data-act="sch-day" data-d="${date}" role="button" tabindex="0"`:''}><div class="ag-d"><b>${parseYmd(date).getDate()}</b><span>${DOW[parseYmd(date).getDay()]}</span></div>
-      <div class="ag-mid"><div class="ag-s">${list.map(x => shiftChip(x)).join('') || '<span class="none">нет смены</span>'}</div>${barHtml(list)}</div></div>`); }
+      <div class="ag-mid"><div class="ag-s">${studioClosed(date)?'<span class="closed-label">Выходной · студия закрыта</span>':list.map(x => shiftChip(x)).join('') || '<span class="none">нет смены</span>'}</div>${barHtml(list)}</div></div>`); }
   return `<div style="display:flex;flex-direction:column;gap:16px">
     <div class="toolbar"><h2>График смен</h2><span class="spacer"></span>
       <div class="datebox"><button class="iconbtn" data-act="sch-shift" data-n="-1" aria-label="Предыдущий месяц">‹</button><span class="mlabel">${monthName(M)}</span><button class="iconbtn" data-act="sch-shift" data-n="1" aria-label="Следующий месяц">›</button></div></div>
-    <div class="card today-shift"><span class="eyebrow">Сегодня · ${fmtDay(T)}</span>${todayList.length ? `<div class="chips">${todayList.map(x => shiftChip(x)).join('')}</div>
+    <div class="card today-shift"><span class="eyebrow">Сегодня · ${fmtDay(T)}</span>${studioClosed(T)?'<span class="closed-label">Выходной · студия закрыта</span>':todayList.length ? `<div class="chips">${todayList.map(x => shiftChip(x)).join('')}</div>
       <div class="now-line">${todayList.map(x => { const st = shiftStatus(x); return `<span class="now-st ${st.k}"><i aria-hidden="true"></i>${esc(userById(x.adminId)?.name||'')}: <span class="now-t" data-start="${x.start}" data-end="${x.end}">${st.label}</span></span>`; }).join('')}</div>` : '<span class="muted">по графику сегодня никого</span>'}
       ${can ? '<span class="small muted">Нажмите на день, чтобы поставить или изменить смену. По умолчанию — 09:00–21:00, половины: 1-я 09:00–15:00, 2-я 15:00–21:00.</span>' : '<span class="small muted">График меняют управляющий и владельцы.</span>'}</div>
     <div class="card sch-card"><div class="sch-grid">${['пн','вт','ср','чт','пт','сб','вс'].map(x=>`<div class="dow">${x}</div>`).join('')}${cells.join('')}</div>
@@ -3786,12 +3883,12 @@ function viewSched(){
       ${sums.map(r => `<tr><td><span style="display:inline-flex;gap:8px;align-items:center">${ava(r.a.id,true)}<b>${esc(r.a.name)}</b></span></td>
         <td><span class="emp-bar" title="${String(r.n).replace('.',',')} смен"><i style="width:${Math.round(r.n/maxN*100)}%;background:${esc(r.a.color||'#C9BFE8')}"></i></span></td>
         <td class="r">${String(r.n).replace('.',',')}</td><td class="r">${r.halves||'—'}</td><td class="r">${Math.round(r.hours)}</td>${can?`<td class="r"><b>${money(r.pay)}</b></td>`:''}</tr>`).join('')}
-    </tbody></table></div>${can?'<p class="small muted">На смену можно ставить администраторов, управляющего и владельцев; одновременно — только один человек. Оплата смен попадает в «Продажи и зарплата» автоматически, включая смены владельцев с совмещением администратора.</p>':''}</div></div>`;
+    </tbody></table></div></div></div>`;
 }
 function shiftsModal(m){
   const rates = { ...DEFAULT_RATES, ...((S.data.settings||{}).shiftRates||{}) };
   const rows = m.rows;
-  return `<div class="overlay" data-act="close-bg"><div class="modal" style="max-width:720px"><div class="modal-h"><h3>Смены · ${fmtDay(m.date)}, ${DOW_FULL[parseYmd(m.date).getDay()]}</h3>${closeX}</div>
+  return `<div class="overlay" data-act="close-bg"><div class="modal" style="max-width:720px"><div class="modal-h"><h3>Смены · ${fmtDay(m.date)}, ${DOW_FULL[parseYmd(m.date).getDay()]}</h3>${closeX}</div><label class="studio-closed"><input type="checkbox" id="sr-closed"${m.closed?' checked':''}> Выходной — студия не работает</label>
     ${rows.length ? rows.map((r,i) => { const sp = shiftPay(r, payrollShiftRates(r.adminId)); return `<div class="sh-row">
       <div class="field"><label for="sr-a-${i}">Кто на смене</label><select class="input" id="sr-a-${i}" data-sr="${i}" data-k="adminId">${shiftStaff().map(a => `<option value="${a.id}"${r.adminId===a.id?' selected':''}>${esc(a.name)} · ${rolesOf(a).map(x => ROLES[x].toLowerCase()).join(' + ')}</option>`).join('')}</select></div>
       <div class="field"><label for="sr-s-${i}">С</label><input class="input" type="time" id="sr-s-${i}" data-sr="${i}" data-k="start" value="${r.start}" step="900"></div>
@@ -3799,11 +3896,11 @@ function shiftsModal(m){
       <div class="field"><label for="sr-t-${i}">Оплата</label><select class="input" id="sr-t-${i}" data-sr="${i}" data-k="type"><option value="auto"${r.type==='auto'?' selected':''}>по времени</option>${SHIFT_TYPES.map(t => `<option value="${t.k}"${r.type===t.k?' selected':''}>${t.name}</option>`).join('')}</select></div>
       <label class="half"><input type="checkbox" data-sr="${i}" data-k="half"${r.half?' checked':''}> ½ смены</label>
       <div class="sh-pay small"><b>${money(sp.pay)}</b><span class="muted">${SHIFT_TYPES.find(t=>t.k===sp.kind).name.toLowerCase()}${r.half?', половина':''}</span></div>
-      <button type="button" class="iconbtn" data-act="sr-del" data-i="${i}" aria-label="Убрать смену">✕</button></div>`; }).join('') : '<p class="muted">В этот день смен нет.</p>'}
+      <button type="button" class="iconbtn sh-remove" data-act="sr-del" data-i="${i}" aria-label="Убрать смену">✕</button></div>`; }).join('') : '<p class="muted">В этот день смен нет.</p>'}
     ${(() => { const so = rows.slice().sort((x,y) => x.start.localeCompare(y.start)); for (let i=1;i<so.length;i++) if (so[i].start < so[i-1].end) return `<div class="note warn">Одновременно может работать только один администратор. Смены ${so[i-1].start}–${so[i-1].end} и ${so[i].start}–${so[i].end} пересекаются — поправьте время.</div>`; return ''; })()}
     <div class="toolbar"><button type="button" class="btn sm" data-act="sr-add">+ Смена 09:00–21:00</button>
-      <button type="button" class="btn sm" data-act="sr-add" data-half1="1"${rows.some(r => r.end <= '15:00') ? ' disabled title="Первая половина на этот день уже есть»' : ''}>+ 1-я половина 09:00–15:00</button>
-      <button type="button" class="btn sm" data-act="sr-add" data-half="1"${rows.some(r => r.start >= '15:00') ? ' disabled title="Вторая половина на этот день уже есть»' : ''}>+ 2-я половина 15:00–21:00</button></div>
+      <button type="button" class="btn sm" data-act="sr-add" data-half1="1"${rows.some(r => r.end <= '15:00') ? ' disabled title="Первая половина на этот день уже есть"' : ''}>+ 1-я половина 09:00–15:00</button>
+      <button type="button" class="btn sm" data-act="sr-add" data-half="1"${rows.some(r => r.start >= '15:00') ? ' disabled title="Вторая половина на этот день уже есть"' : ''}>+ 2-я половина 15:00–21:00</button></div>
     <p class="small muted">Половины смены: 1-я 09:00–15:00 и 2-я 15:00–21:00 — в день можно закрыть двумя людьми. Половинчатая смена оплачивается по коэффициенту ${String(rates.halfFactor).replace('.',',')} от ставки (меняется в «Продажи и зарплата»).</p>
     <div class="modal-f"><span class="spacer"></span><button class="btn" data-act="close">Отмена</button><button class="btn primary" data-act="sr-save">Сохранить</button></div></div></div>`;
 }
@@ -3820,19 +3917,19 @@ function reportText(r){
   const total = money.reduce((a,f) => a + (Number(repVal(r,f.k))||0), 0);
   const blocks = [[`📆 Дата отчета: ${pad(d.getDate())}.${pad(d.getMonth()+1)}.${d.getFullYear()} г.`, ...(money.length?[`💰 Всего: ${fmtN(total)}`]:[]), ...money.map(line)].join('\n')];
   if (counts.length) blocks.push(counts.map(line).join('\n'));
-  blocks.push(`4️⃣ Задач выполнено ${r.tasksDone} из ${r.tasksTotal}`);
+  blocks.push(`Мобифитнес: выполнено задач ${Number(r.mobifitTasksDone)||0}\nПанель: выполнено ${r.tasksDone} из ${r.tasksTotal}`);
   if (other.length) blocks.push(other.map(line).join('\n'));
   if (r.comment) blocks.push(`💬 ${r.comment}`);
   return blocks.join('\n\n');
 }
 const reportTotal = r => repFields().filter(f => f.inTotal).reduce((a,f) => a + (Number(repVal(r,f.k))||0), 0);
-const dayTeamTasks = date => S.data.tasks.filter(t => t.due===date && t.level==='team' && t.status!=='cancel');
+const dayTeamTasks = date => S.data.tasks.filter(t => t.due===date && t.level==='team' && t.status!=='cancel'&&!t.eventArchived);
 const driveNote = date => `Google Документ «Отчёты смен Sukha Prana» · фото: папка «Отчёты смен / ${date.slice(0,7)}», файл «Чек_${date}.jpg»`;
 function viewRep(){
   const date = S.repDate || todayStr(); S.repDate = date;
   const rep = (S.data.reports||[]).find(r => r.date===date);
   const onShift = shiftsOn(date); const mine = onShift.some(x => x.adminId===S.user.id); const owner = isOwner(S.user);
-  const canEdit = mine || owner;
+  const canEdit = !!S.user;
   const tt = dayTeamTasks(date); const tDone = tt.filter(t => t.status==='done').length;
   let main;
   if (S.repEdit && canEdit) main = reportForm(date, rep, tDone, tt.length);
@@ -3841,37 +3938,36 @@ function viewRep(){
       <figure class="rep-photo"><img ${photoAttrs(rep.photo)} alt="Фото чека за ${fmtDay(date)}" data-act="zoom"><figcaption class="small muted">${esc(rep.photoName||`Чек_${date}.jpg`)} · нажмите, чтобы увеличить</figcaption></figure></div>
       <p class="small muted">Сдал(а) ${esc(nameOf(rep.createdBy))}${rep.updatedBy && rep.updatedBy!==rep.createdBy?`, изменил(а) ${esc(nameOf(rep.updatedBy))}`:''} · ${fmtDT(rep.updatedAt)}.</p>
       <p class="small drive">${CONFIG.MODE==='demo'?'В рабочей версии сохраняется: ':'Сохранено: '}${esc(driveNote(date))}</p>
-      <div class="modal-f"><button class="btn" data-act="rep-copy">Скопировать текст для чата</button>${canEdit?`<button class="btn primary" data-act="rep-edit">${mine?'Изменить':'Исправить (владелец)'}</button>`:''}</div></div>`;
+      <div class="modal-f"><button class="btn" data-act="rep-copy">Скопировать текст для чата</button>${canEdit?`<button class="btn primary" data-act="rep-edit">Изменить отчёт</button>`:''}</div></div>`;
   else main = `<div class="card"><div class="card-h"><h3>Отчёт за ${fmtDay(date)}</h3><span class="badge ${date<todayStr()?'b-over':'b-work'}">${date<todayStr()?'не сдан':'ещё не сдан'}</span></div>
-      ${onShift.length ? `<p>Сдаёт администратор на смене: <b>${onShift.map(x => esc(nameOf(x.adminId))).join(', ')}</b>.</p>` : '<p class="muted">По графику в этот день смены нет.</p>'}
-      ${canEdit ? `<button class="btn primary" data-act="rep-edit">${mine?'Заполнить отчёт':'Заполнить за администратора (владелец)'}</button>` : '<p class="small muted">Заполнить и изменить отчёт может только тот, кто работает в этот день.</p>'}</div>`;
+      ${onShift.length ? `<p>В графике на этот день: <b>${onShift.map(x => esc(nameOf(x.adminId))).join(', ')}</b>.</p>` : '<p class="muted">По графику в этот день смены нет.</p>'}
+      ${canEdit ? `<button class="btn primary" data-act="rep-edit">Заполнить отчёт</button>` : '<p class="small muted">Заполнить и изменить отчёт может только тот, кто работает в этот день.</p>'}</div>`;
   const hist = []; for (let i=0;i<14;i++){ const d = addDays(todayStr(), -i); const r = (S.data.reports||[]).find(x => x.date===d); const sh = shiftsOn(d);
     hist.push(`<tr class="pick${d===date?' sel':''}" data-act="rep-date" data-d="${d}"><td class="num">${fmtDayShort(d)} <span class="muted small">${DOW[parseYmd(d).getDay()]}</span></td><td>${sh.map(x => esc(nameOf(x.adminId))).join(', ')||'<span class="muted">—</span>'}</td>
       <td class="r">${r?money(reportTotal(r)):'—'}</td><td>${r?'<span class="badge b-done">сдан</span>':sh.length?(d===todayStr()?'<span class="badge b-work">сегодня</span>':'<span class="badge b-over">нет</span>'):'<span class="muted small">нет смены</span>'}</td></tr>`); }
   return `<div style="display:flex;flex-direction:column;gap:16px">
-    <div class="toolbar"><h2>Отчёт смены</h2><span class="spacer"></span>${owner?'<button class="btn" data-act="repfields">Поля отчёта</button>':''}<div class="datebox"><button class="iconbtn" data-act="rep-shift" data-n="-1" aria-label="Предыдущий день">‹</button><input type="date" id="f-repdate" value="${date}" max="${todayStr()}" aria-label="Дата отчёта"><button class="iconbtn" data-act="rep-shift" data-n="1" aria-label="Следующий день">›</button></div></div>
+    <div class="toolbar"><h2>Отчёт смены</h2><span class="spacer"></span>${owner?'<button class="btn" data-act="repfields">Поля отчёта</button>':''}<div class="datebox"><button class="iconbtn" data-act="rep-shift" data-n="-1" aria-label="Предыдущий день">‹</button><input type="date" id="f-repdate" value="${date}" aria-label="Дата отчёта"><button class="iconbtn" data-act="rep-shift" data-n="1" aria-label="Следующий день">›</button></div></div>
     <div class="sal-grid"><div class="sal-col">${main}</div>
     <div class="sal-side"><div class="card"><div class="card-h"><h3>Последние 2 недели</h3></div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>Дата</th><th>Смена</th><th class="r">Всего</th><th>Отчёт</th></tr></thead><tbody>${hist.join('')}</tbody></table></div>
-      <p class="small muted">Отчёты видят все администраторы, управляющий и владельцы. Каждый отчёт дописывается в Google Документ, фото чека — в папку месяца на Google Диске с датой отчёта в названии.</p></div></div></div></div>`;
+</div></div></div></div>`;
 }
 function reportForm(date, rep, tDone, tTotal){
   const F = repFields();
-  if (!S.repDraft){ const vals = {}; F.forEach(f => vals[f.k] = rep ? repVal(rep, f.k) : ''); S.repDraft = { values:vals, comment:rep?.comment||'', photo:rep?.photo||'' }; }
+  if (!S.repDraft){ const vals = {}; F.forEach(f => vals[f.k] = rep ? repVal(rep, f.k) : ''); S.repDraft = { values:vals, comment:rep?.comment||'', photo:rep?.photo||'',mobifitTasksDone:rep?.mobifitTasksDone??'' }; }
   const r = S.repDraft; const total = F.filter(f => f.inTotal).reduce((a,f) => a + (Number(r.values[f.k])||0), 0);
   const fld = f => f.type==='text'
     ? `<div class="field"><label for="rpf-${f.k}">${esc(f.emoji)} ${esc(f.label)}</label><input class="input" id="rpf-${f.k}" data-rp="${esc(f.k)}" value="${esc(r.values[f.k]??'')}"></div>`
     : `<div class="field"><label for="rpf-${f.k}">${esc(f.emoji)} ${esc(f.label)}${f.type==='money'?', ₽':''}</label><input class="input num" id="rpf-${f.k}" data-rp="${esc(f.k)}" type="number" min="0" step="1" inputmode="numeric" value="${r.values[f.k]??''}" placeholder="0"></div>`;
   const money = F.filter(f => f.inTotal), counts = F.filter(f => f.type==='count'), other = F.filter(f => !f.inTotal && f.type!=='count');
-  const onShift = shiftsOn(date).some(x => x.adminId===S.user.id);
-  return `<form class="card" id="rep-form"><div class="card-h"><h3>Отчёт за ${fmtDay(date)}</h3><span class="small muted">${onShift?'заполняет администратор на смене':'правка владельцем — отметится в отчёте'}</span></div>
+  return `<form class="card" id="rep-form"><div class="card-h"><h3>Отчёт за ${fmtDay(date)}</h3><span class="small muted">Автор и изменения сохраняются в отчёте</span></div>
     ${money.length ? `<div class="rep-sec"><span class="eyebrow">Выручка за смену</span><div class="grid3">${money.map(fld).join('')}</div>
-      <div class="rep-total">💰 Всего: <b class="num" id="rp-total">${fmtN(total)}</b> <span class="small muted">считается само</span></div></div>` : ''}
+      <div class="rep-total">💰 Всего: <b class="num" id="rp-total">${fmtN(total)}</b></div></div>` : ''}
     ${counts.length ? `<div class="rep-sec"><span class="eyebrow">Продажи и показатели</span><div class="grid3">${counts.map(fld).join('')}</div></div>` : ''}
-    <div class="rep-sec"><span class="eyebrow">Задачи</span><p>4️⃣ Задач выполнено <b>${tDone} из ${tTotal}</b> <span class="small muted">— по чек-листу команды, обновится при сохранении</span></p></div>
+    <div class="rep-sec"><span class="eyebrow">Задачи</span><label class="field">Количество выполненных задач в Мобифитнес<input class="input" id="rp-mobifit" type="number" min="0" max="100000" step="1" value="${r.mobifitTasksDone??''}" placeholder="0"></label><p>4️⃣ Задач выполнено <b>${tDone} из ${tTotal}</b> <span class="small muted">— по чек-листу команды, обновится при сохранении</span></p></div>
     ${other.length ? `<div class="rep-sec"><span class="eyebrow">Касса и прочее</span><div class="grid2">${other.map(fld).join('')}</div></div>` : ''}
     <div class="rep-sec"><span class="eyebrow">Фото чека — обязательно</span>
       <div class="photo-in">${r.photo ? `<img ${photoAttrs(r.photo)} alt="Фото чека" data-act="zoom"><button type="button" class="btn sm ghost" data-act="rp-photo-del">Заменить</button>`
-        : `<label class="dropzone small-dz" for="rp-photo"><b>Сфотографировать или выбрать чек</b><span class="small muted">Сохранится как «Чек_${date}.jpg»</span><input type="file" id="rp-photo" accept="image/*" capture="environment" hidden></label>`}</div></div>
+        : `<label class="dropzone small-dz" for="rp-photo"><b>Выбрать фото из галереи или сделать снимок</b><span class="small muted">Сохранится как «Чек_${date}.jpg»</span><input type="file" id="rp-photo" accept="image/*" hidden></label>`}</div></div>
     <div class="field"><label for="rp-comment">Комментарий (необязательно)</label><textarea class="input" id="rp-comment" data-rp-c="1" rows="2">${esc(r.comment)}</textarea></div>
     <div class="modal-f"><button type="button" class="btn" data-act="rep-cancel">Отмена</button><button class="btn primary" type="submit">${rep?'Сохранить изменения':'Сдать отчёт'}</button></div></form>`;
 }
@@ -4286,14 +4382,23 @@ root.addEventListener('click', e => {
     case 'show-overdue': S.view='day'; S.overdueOnly=true; render(); break;
     case 'hide-overdue': S.overdueOnly=false; render(); break;
     case 'day-shift': S.date = addDays(S.date, Number(el.dataset.n)); S.overdueOnly=false; render(); break;
-    case 'go-today': S.date = todayStr(); render(); break;
+    case 'period-apply': {const from=document.getElementById('period-from').value,to=document.getElementById('period-to').value;if(!validDate(from)||!validDate(to)||from>to){toast('Укажите начало и конец периода в правильном порядке.',true);break;}S.periodFrom=from;S.periodTo=to;S.view='day';render();break;}
+    case 'period-week': S.periodFrom=S.date;S.periodTo=addDays(S.date,6);S.view='day';render();break;
+    case 'period-clear': S.periodFrom='';S.periodTo='';render();break;
+    case 'go-today': S.periodFrom='';S.periodTo='';S.date = todayStr(); render(); break;
     case 'toggle-sec': S.expanded[el.dataset.k] = !S.expanded[el.dataset.k]; render(); break;
     case 'cal-shift': { const [y,m] = S.calMonth.split('-').map(Number); const d = new Date(y, m-1+Number(el.dataset.n), 1); S.calMonth = ymd(d).slice(0,7); render(); break; }
-    case 'cal-pick': S.date = el.dataset.d; S.view='day'; S.overdueOnly=false; render(); break;
+    case 'cal-pick': S.periodFrom='';S.periodTo='';S.date = el.dataset.d; S.view='day'; S.overdueOnly=false; render(); break;
     /* задачи */
+    case 'event-edit': if(canManageBirthdays(S.user)){S.modal={type:'event',id};render();}break;
+    case 'event-info': S.modal={type:'eventinfo',id};render();break;
+    case 'event-toggle-archive': S.eventArchive=!S.eventArchive;render();break;
+    case 'event-task-add': {const e=(S.data.events||[]).find(e=>e.id===id);if(!e||!canManageBirthdays(S.user))break;S.modal={type:'task',task:blankTask({level:'team',parentId:e.rootTaskId,block:'События',due:e.date,start:todayStr()<e.date?todayStr():e.date,assignee:e.assignee})};render();break;}
+    case 'event-archive': S.modal={type:'confirm',title:'Убрать событие в архив?',text:'Событие и его задачи исчезнут из рабочих списков. Выполненная история сохранится; событие можно восстановить из архива.',yes:'В архив',on:async()=>{const r=await Api.call('archiveEvent',{id,archived:true});S.data.events=r.events;S.data.tasks=r.tasks;}};render();break;
+    case 'event-restore': run(async()=>{const r=await Api.call('archiveEvent',{id,archived:false});S.data.events=r.events;S.data.tasks=r.tasks;render();},'Событие восстановлено');break;
     case 'new-task': S.modal = { type:'task', task:blankTask() }; render(); document.getElementById('tf-title')?.focus(); break;
     case 'new-child': { const p = S.data.tasks.find(x => x.id===id); S.modal = { type:'task', task:blankTask({ parentId:id, level:p.level, block:p.block, due:p.due, assignee:p.assignee }), backTo:id }; render(); document.getElementById('tf-title')?.focus(); break; }
-    case 'edit': { const t = S.data.tasks.find(x => x.id===id); if (t){ S.modal = { type:'task', task:JSON.parse(JSON.stringify(t)) }; render(); } break; }
+    case 'edit': { const t = S.data.tasks.find(x => x.id===id); if(t?.eventRoot){S.modal={type:'eventinfo',id:t.eventId};render();break;}if (t){ S.modal = { type:'task', task:JSON.parse(JSON.stringify(t)) }; render(); } break; }
     case 'close': if (S.modal?.backTo){ const p = S.data.tasks.find(x => x.id===S.modal.backTo); S.modal = p ? { type:'task', task:JSON.parse(JSON.stringify(p)) } : null; } else S.modal=null; render(); break;
     case 'close-bg': S.modal=null; render(); break;
     case 'comments': { const t = S.data.tasks.find(x => x.id===id); if (t){ S.modal = { type:'task', task:JSON.parse(JSON.stringify(t)) }; render(); const ta = document.getElementById('cmt-text'); ta?.focus(); document.getElementById('cmt-list')?.scrollTo(0, 1e6); ta?.scrollIntoView({ block:'center' }); } break; }
@@ -4432,6 +4537,7 @@ root.addEventListener('click', e => {
     /* Баннер «Доступна новая версия» */
     case 'upd-reload': location.reload(); break;
     case 'user-edit': S.modal = { type:'user', id }; render(); break;
+    case 'birthday-clear': run(async()=>{const r=await Api.call('saveBirthday',{id,birthDate:'',kind:el.dataset.kind});const p=el.dataset.kind==='trainer'?trainerById(id):userById(id);if(p)p.birthDate=r.birthDate;render();},'Дата удалена');break;
     case 'trainer-edit': S.modal = { type:'trainer', id }; render(); document.getElementById('trf-n')?.focus(); break;
     /* продажи и зарплата */
     case 'sal-tab': if(fieldDrafts.size){toast('Сначала сохраните изменения.',true);break;} S.salTab = el.dataset.k;if(S.salTab==='owners'&&!S.data.finance?.[S.salMonth]){run(async()=>{S.data.finance=await Api.call('getFinance',{month:S.salMonth});render();});}else render();break;
@@ -4462,8 +4568,8 @@ root.addEventListener('click', e => {
     case 'mv-quick': { const i = document.getElementById('mv-d'); if (i) i.value = el.dataset.d; root.querySelectorAll('[data-act=mv-quick]').forEach(c => c.classList.toggle('on', c===el)); break; }
     /* график */
     case 'sch-shift': { const [y,m] = (S.schMonth||todayStr().slice(0,7)).split('-').map(Number); S.schMonth = ymd(new Date(y, m-1+Number(el.dataset.n), 1)).slice(0,7); render(); break; }
-    case 'sch-day': { const date = el.dataset.d; S.modal = { type:'shifts', date, rows: shiftsOn(date).map(x => ({ ...x })) }; render(); break; }
-    case 'sr-add': { const half = el.dataset.half==='1'; const half1 = el.dataset.half1==='1'; const used = S.modal.rows.map(r => r.adminId); const a = adminsList().find(x => !used.includes(x.id)) || shiftStaff().find(x => !used.includes(x.id)) || shiftStaff()[0];
+    case 'sch-day': { const date = el.dataset.d; S.modal = { type:'shifts', date, closed:studioClosed(date), rows: shiftsOn(date).map(x => ({ ...x })) }; render(); break; }
+    case 'sr-add': { if(S.modal.closed){toast('Снимите отметку выходного перед добавлением смены.',true);break;}const half = el.dataset.half==='1'; const half1 = el.dataset.half1==='1'; const used = S.modal.rows.map(r => r.adminId); const a = adminsList().find(x => !used.includes(x.id)) || shiftStaff().find(x => !used.includes(x.id)) || shiftStaff()[0];
       const rows = S.modal.rows; const lastEnd = rows.map(r => r.end).sort().pop();
       if (half && rows.length===1 && rows[0].start < '15:00' && rows[0].end > '15:00'){ rows[0].end = '15:00'; rows[0].half = true; }
       const start = half ? (lastEnd && lastEnd < '21:00' && rows.length>1 ? lastEnd : '15:00') : SHIFT_DEFAULT.start;
@@ -4473,13 +4579,13 @@ root.addEventListener('click', e => {
       } else rows.push({ adminId:a?.id||'', start, end:SHIFT_DEFAULT.end, half, type:'auto', note:'' });
       render(); break; }
     case 'sr-del': S.modal.rows.splice(Number(el.dataset.i),1); render(); break;
-    case 'sr-save': { const m = S.modal; run(async () => { S.data.schedule = await Api.call('saveShifts', { date:m.date, shifts:m.rows }); S.modal = null; render(); }, 'График сохранён'); break; }
+    case 'sr-save': { const m = S.modal; run(async () => { S.data.schedule = await Api.call('saveShifts', { date:m.date, shifts:m.rows,closed:!!m.closed });S.data.closedDays={...S.data.closedDays,[m.date]:!!m.closed}; S.modal = null; render(); }, 'График сохранён'); break; }
     /* отчёт смены */
     case 'rep-date': S.repDate = el.dataset.d; S.repEdit = false; S.repDraft = null; render(); break;
-    case 'rep-shift': { const d = addDays(S.repDate||todayStr(), Number(el.dataset.n)); if (d <= todayStr()){ S.repDate = d; S.repEdit=false; S.repDraft=null; render(); } break; }
+    case 'rep-shift': { const d = addDays(S.repDate||todayStr(), Number(el.dataset.n)); if (validDate(d)){ S.repDate = d; S.repEdit=false; S.repDraft=null; render(); } break; }
     case 'rep-edit': S.repEdit = true; S.repDraft = null; render(); break;
     case 'rep-cancel': S.repEdit = false; S.repDraft = null; render(); break;
-    case 'rp-photo-del': S.repDraft.photo = ''; render(); break;
+    case 'rp-photo-del': S.repPhotoRequest = (S.repPhotoRequest || 0) + 1; S.repDraft.photo = ''; render(); break;
     case 'repfields': S.modal = { type:'repfields', list: repFields().map(f => ({ ...f })) }; render(); break;
     case 'rf-add': S.modal.list.push({ k:'', label:'', emoji:'', type:el.dataset.t, inTotal:false }); render(); root.querySelectorAll('.rf-row input[data-k=label]')[S.modal.list.length-1]?.focus(); break;
     case 'rf-del': S.modal.list.splice(Number(el.dataset.i),1); render(); break;
@@ -4571,6 +4677,7 @@ root.addEventListener('keydown', e => {
   if (e.key==='Escape' && S.navOpen){ setNavOpen(''); } /* раскрытое меню групп закрывается по Esc */
   if (e.key==='Enter' && (e.ctrlKey||e.metaKey) && e.target.id==='cmt-text'){ e.preventDefault(); addComment(root.querySelector('[data-act="add-comment"]').dataset.id); }
 });
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&S.modal?.type==='img'){S.modal=null;render();}});
 /* Клик мимо раскрытой группы меню — свернуть её (capture, чтобы сработать до остальных обработчиков) */
 document.addEventListener('click', e => { if (S.navOpen && !(e.target.closest && e.target.closest('.nav-group'))) setNavOpen(''); }, true);
 
@@ -4592,6 +4699,7 @@ root.addEventListener('input', e => {
     list.innerHTML = found.length ? found.map(x => `<button type="button" class="pp-i" data-act="pp-pick" data-id="${x.id}"><b>${esc(x.title)}</b><span class="small muted">${x.assignee?esc(nameOf(x.assignee)):'Админ смены'} · до ${fmtDayShort(x.due)}</span></button>`).join('') : '<div class="pp-none small muted">Ничего не найдено — общая задача должна быть открытой и не регулярной</div>';
     list.hidden = false; return; }
   if (r.dataset.rf!=null && S.modal?.type==='repfields' && r.type!=='checkbox' && r.tagName==='INPUT'){ S.modal.list[Number(r.dataset.rf)][r.dataset.k] = r.value; return; }
+  if(r.id==='rp-mobifit'&&S.repDraft){S.repDraft.mobifitTasksDone=r.value;return;}
   if (r.dataset.rpC && S.repDraft){ S.repDraft.comment = r.value; return; }
   if (r.dataset.rp && S.repDraft){ S.repDraft.values[r.dataset.rp] = r.value; const tt = document.getElementById('rp-total'); if (tt) tt.textContent = fmtN(repFields().filter(f => f.inTotal).reduce((a,f) => a + (Number(S.repDraft.values[f.k])||0), 0)); return; }
   // живой пересчёт процента в окне продажи
@@ -4608,6 +4716,7 @@ function syncChip(input){ if (input.type==='radio') input.closest('.chips')?.que
 root.addEventListener('change', e => {
   const r = e.target;
   if(r.matches(draftSelector)){draftField(r);return;}
+  if(r.id==='sr-closed'&&S.modal?.type==='shifts'){if(r.checked&&S.modal.rows.length){r.checked=false;toast('Сначала уберите смены этого дня, затем отметьте выходной.',true);return;}S.modal.closed=r.checked;render();return;}
   if(fieldDrafts.size){if(r.id==='f-salmonth')r.value=S.salMonth;if(r.id==='f-finmonth')r.value=S.finMonth;toast('Сохраните или отмените изменения перед переключением.',true);return;}
   if (r.closest?.('.chip') && (r.type==='radio' || r.type==='checkbox')) syncChip(r);
   if (r.name==='rg-role'){ S.regRole = r.value; return; }
@@ -4621,8 +4730,20 @@ root.addEventListener('change', e => {
     run(async () => { const res = await Api.call('setChecklist', { id, itemId:it.id, p }); replaceIn(S.data.tasks, res.task); if (res.parent) replaceIn(S.data.tasks, res.parent); refreshTaskModal(id); render(); },
       willDone && t0.status!=='done' ? 'Готово! Все пункты выполнены' : null); return; }
   if (r.dataset.sr!=null && S.modal?.type==='shifts'){ const row = S.modal.rows[Number(r.dataset.sr)]; row[r.dataset.k] = r.type==='checkbox' ? r.checked : r.value; render(); return; }
-  if (r.id==='rp-photo' && r.files?.[0]){ const fr = new FileReader(); fr.onload = async () => { const img = await compressImg(fr.result); if (!img){ toast('Не удалось прочитать фото. Нужен JPG или PNG.', true); return; } S.repDraft.photo = img; render(); }; fr.readAsDataURL(r.files[0]); return; }
-  if (r.id==='f-repdate' && r.value){ S.repDate = r.value > todayStr() ? todayStr() : r.value; S.repEdit=false; S.repDraft=null; render(); return; }
+  if (r.id==='rp-photo' && r.files?.[0]){
+    const draft = S.repDraft, request = (S.repPhotoRequest || 0) + 1; S.repPhotoRequest = request;
+    const fr = new FileReader();
+    fr.onload = async () => {
+      const img = await compressImg(fr.result);
+      // Выбор фото не должен подменять другой отчёт после смены даты или нового выбора.
+      if (S.repDraft !== draft || S.repPhotoRequest !== request) return;
+      if (!img){ toast('Не удалось прочитать фото. Нужен JPG или PNG.', true); return; }
+      draft.photo = img; render();
+    };
+    fr.onerror = () => { if (S.repDraft === draft && S.repPhotoRequest === request) toast('Не удалось прочитать файл.', true); };
+    fr.readAsDataURL(r.files[0]); return;
+  }
+  if (r.id==='f-repdate' && r.value){ S.repDate = r.value; S.repEdit=false; S.repDraft=null; render(); return; }
   if (r.dataset.rate){ run(async () => { S.data.settings = await Api.call('saveRates', { rates:{ [r.dataset.rate]: r.value } }); render(); }, 'Ставка сохранена'); return; }
   if ((r.id==='pf-from' || r.id==='pf-to')){ const a = document.getElementById('pf-from'), b = document.getElementById('pf-to'); if (a.value && b.value && a.value.slice(0,7)!==b.value.slice(0,7)){ toast('Период выплаты — в пределах одного месяца.', true); b.value = a.value; } return; }
   if (r.matches('select[data-act="status"]')){
@@ -4675,6 +4796,7 @@ root.addEventListener('change', e => {
     run(async () => { S.data.rates = await Api.call('saveRate', { kind, id, rate }); render(); }, 'Ставка сохранена'); return; }
   if (r.dataset.fin){ const [grp, key] = r.dataset.fin.split('.'); const val = r.value==='' ? (grp==='adminsManual' ? '' : 0) : Number(r.value);
     run(async () => { await saveFin(key ? { [grp]:{ [key]:val } } : { [grp]:val }); render(); }); return; }
+  if(r.id==='event-month'){S.eventMonth=r.value;render();return;}
   if (r.id==='f-date' && r.value){ S.date = r.value; S.overdueOnly=false; render(); }
   if (r.id==='f-person'){ S.person = r.value; render(); }
   if (r.id==='f-level'){ S.level = r.value; render(); }
@@ -4706,11 +4828,16 @@ root.addEventListener('submit', e => {
   e.preventDefault();
   const f = e.target;if(fieldDrafts.size){toast('Сначала сохраните или отмените изменения полей.',true);return;} const v = id => document.getElementById(id)?.value ?? '';
   if(f.classList.contains('payout-role-form')){const salaryKey=f.elements.salaryKey.value;run(async()=>{const p=await Api.call('assignPayoutRole',{id:f.dataset.id,salaryKey});replaceIn(S.data.payouts,p);render();},'Должность сохранена');return;}
+  if(f.id==='event-form'){
+    const event={id:f.dataset.id||undefined,title:v('ev-title').trim(),date:v('ev-date'),time:v('ev-time'),assignee:v('ev-person'),location:v('ev-location'),note:v('ev-note'),...(f.dataset.id?{}:{registered:Number(v('ev-registered')),interested:Number(v('ev-interested'))}),moveTasks:!!document.getElementById('ev-move')?.checked,newTasks:v('ev-tasks').split(/\r?\n/).map(x=>x.trim()).filter(Boolean)};
+    run(async()=>{const r=await Api.call('saveEvent',{event,requestId:f.dataset.requestId});S.data.events=r.events;S.data.tasks=r.tasks;S.eventMonth=r.event.date.slice(0,7);S.modal=null;render();},'Событие и задачи сохранены');return;
+  }
+  if(f.classList.contains('event-counts')){run(async()=>{const r=await Api.call('saveEventCounts',{id:f.dataset.id,registered:Number(f.elements.registered.value),interested:Number(f.elements.interested.value)});S.data.events=r.events;S.data.tasks=r.tasks;render();},'Участники сохранены');return;}
   if(f.id==='birthday-settings'){
     run(async()=>{S.data.notify=await Api.call('saveNotify',{notify:{birthdayOffsets:v('birthday-days').split(/[,;\s]+/).filter(Boolean).map(Number),types:{birthday:document.getElementById('birthday-enabled').checked}}});render();},'Напоминания сохранены');return;
   }
   if(f.dataset.birthday){
-    const id=f.dataset.birthday,birthDate=f.elements.birthDate.value,kind=f.dataset.personKind;
+    const id=f.dataset.birthday,kind=f.dataset.personKind,md=pad(Number(f.elements.month.value))+'-'+pad(Number(f.elements.day.value)),birthDate=f.elements.year.value?String(f.elements.year.value)+'-'+md:md;
     run(async()=>{const saved=await Api.call('saveBirthday',{id,birthDate,kind});const person=kind==='trainer'?trainerById(id):userById(id);if(person) person.birthDate=saved.birthDate;render();},'Дата рождения сохранена');return;
   }
   if (f.id==='login-form'){
@@ -4834,6 +4961,7 @@ root.addEventListener('submit', e => {
     run(async () => { const u = await Api.call('saveUser', { user:{ id:f.dataset.id, fullName:v('uf-fio').trim(), phone:v('uf-ph').trim(), email:v('uf-em').trim(),birthDate:v('uf-birth') } }); replaceIn(S.data.users, u); S.modal=null; render(); }, 'Сохранено');
     return;
   }
+  if(f.classList.contains('staff-color-form')){run(async()=>{const person=await Api.call('saveStaffColor',{id:f.dataset.id,color:f.elements.color.value});replaceIn(S.data.users,{...userById(person.id),...person});render();},'Цвет сохранён');return;}
   if (f.id==='trainer-form'){
     run(async () => { const t = await Api.call('saveTrainer', { t:{ id:f.dataset.id, fullName:v('trf-n').trim(), phone:v('trf-p').trim(), note:v('trf-note').trim(), active:document.getElementById('trf-a').checked } }); replaceIn(S.data.trainers, t); S.modal=null; render(); }, 'Тренер сохранён');
     return;
@@ -4998,7 +5126,7 @@ const Push = {
    Автотесты (node vm) подставляют функцию и получают доступ к внутренностям панели для проверки вёрстки и демо-сервера. */
 if (typeof window!=='undefined' && typeof window.__SP_HOOK__==='function') window.__SP_HOOK__({
   S, Api, Auth, loadAll, render, buildAppHtml, switchTab, setNavOpen, getTabsList, getNavGroups, navGroupsHtml, presetBar, presetTargets, presetPrefill,
-  views: { day:viewDay, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, penalties:()=>`<div class="toolbar"><label>Месяц<input class="input" type="month" id="f-salmonth" value="${S.salMonth}"></label></div>`+penaltiesJournal(S.salMonth),fin:viewFin, birthdays:viewBirthdays },
+  views: { day:viewDay,events:viewEvents, sched:viewSched, rep:viewRep, cal:viewCal, stats:viewStats, pay:viewPay, rev:viewRev, guide:viewGuide, inventory:viewInventory, contacts:viewContacts, team:viewTeam, sal:viewSal, penalties:()=>`<div class="toolbar"><label>Месяц<input class="input" type="month" id="f-salmonth" value="${S.salMonth}"></label></div>`+penaltiesJournal(S.salMonth),fin:viewFin, birthdays:viewBirthdays,trainers:viewTrainers,staffcolors:viewStaffColors },
   modals: { preset:presetModal, copymonth:copyMonthModal, chain:()=>renderModal(), shifts:shiftsModal, notifyset:notifySetModal },
   computeNotifications, shiftStatus, durStr,
   parseOrdersCSV, parseStudioCSV, calcFinance, calcPayroll, payPeople, applyCsvImport: (orders, month) => Api.call('importFinanceOrders', { month, orders }),
